@@ -4,7 +4,7 @@ import concurrent.futures
 from flask import Flask, render_template, request, redirect, url_for, flash, Response, stream_with_context, send_from_directory, session, jsonify
 from flask.sessions import SecureCookieSessionInterface
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 from collections import defaultdict
 import shlex
 import copy
@@ -99,44 +99,78 @@ CLOUDFLARE_PROXIED = False
 
 _CACHED_PUBLIC_IP = None
 _CACHED_PUBLIC_IP_TIME = 0
+TRUSTED_PROXIES = []
 
 # ─── 数据与并发线程安全锁 ───
 _data_lock = threading.RLock()
+_sso_container_lock = threading.RLock()
+_nginx_lock = threading.RLock()
+_oidc_meta_lock = threading.RLock()
+_PERM_QUERY_STATE = threading.local()
 _login_fail_lock = threading.Lock()
 _login_fail_records = defaultdict(list)   # {ip: [timestamp, ...]}
 LOGIN_RATE_WINDOW = 300   # 5 分钟滑动窗口
 LOGIN_RATE_MAX_FAIL = 10  # 窗口内最多失败 10 次
 
+def _normalize_valid_ip(ip_str):
+    if not ip_str or not isinstance(ip_str, str):
+        return ""
+    s = ip_str.strip().strip("[]")
+    if not s or len(s) > 64:
+        return ""
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return ""
+
 def _is_trusted_proxy_ip(ip_str):
-    """判定是否为受信任的反向代理来源（本地回环或内网私有网段）"""
+    """判定是否为受信任的反向代理来源（默认仅信任本地回环地址，以及 config.json 中显式配置的 trusted_proxies）"""
     if not ip_str or ip_str == '0.0.0.0':
         return False
     if ip_str in ('127.0.0.1', '::1', 'localhost'):
         return True
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
-        return ip_obj.is_loopback or ip_obj.is_private
+        ip_obj = ipaddress.ip_address(ip_str.strip().strip("[]"))
+        if ip_obj.is_loopback:
+            return True
+        if TRUSTED_PROXIES:
+            for item in TRUSTED_PROXIES:
+                entry = str(item or "").strip()
+                if not entry:
+                    continue
+                try:
+                    if "/" in entry:
+                        if ip_obj in ipaddress.ip_network(entry, strict=False):
+                            return True
+                    elif ip_obj == ipaddress.ip_address(entry.strip("[]")):
+                        return True
+                except ValueError:
+                    continue
+        return False
     except Exception:
         return False
 
 def _get_client_ip():
-    """安全获取真实客户端 IP：从受信任反代链最右侧（最贴近服务器的跳）向左回溯，
-    取第一个非受信地址（rightmost-untrusted）。客户端自行伪造的 XFF 头部段不会被采信（修复S6/N2）"""
-    remote = (request.remote_addr or '0.0.0.0').strip()
+    """安全获取真实客户端 IP：从受信任反代链最右侧向左回溯取首个非受信合法 IP，拒绝畸形伪造头部污染内存表"""
+    raw_remote = (request.remote_addr or '0.0.0.0').strip()
+    remote = _normalize_valid_ip(raw_remote) or '0.0.0.0'
     xff = request.headers.get('X-Forwarded-For', '')
     candidates = [c.strip() for c in xff.split(',') if c.strip()] if xff else []
-    if candidates:
+    if candidates and _is_trusted_proxy_ip(remote):
         current = remote
         idx = len(candidates) - 1
         while _is_trusted_proxy_ip(current) and idx >= 0:
-            current = candidates[idx]
+            cand_ip = _normalize_valid_ip(candidates[idx])
+            if not cand_ip:
+                break
+            current = cand_ip
             idx -= 1
         if current:
             return current
     if _is_trusted_proxy_ip(remote):
-        x_real = request.headers.get('X-Real-IP', '')
+        x_real = _normalize_valid_ip(request.headers.get('X-Real-IP', ''))
         if x_real:
-            return x_real.strip()
+            return x_real
     return remote
 
 def _is_rate_limited(ip):
@@ -168,29 +202,30 @@ def _reset_fail(ip):
 
 # ─── 域名与目标主机格式白名单校验（防路径遍历、任意文件写与 Nginx 注入，修复S7/S8/N3）───
 DOMAIN_RE = re.compile(r'^[a-z0-9]([a-z0-9\-\.]{0,253}[a-z0-9])?$')
+SINGLE_HOST_RE = re.compile(r'^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?$')
 
 def is_valid_domain(domain):
-    """严格校验域名格式，防止路径遍历攻击与换行注入"""
+    """严格校验多级 DNS 域名格式（至少包含一个点），防止路径遍历、换行注入及单标签非法根域 Cookie"""
     if not domain or not isinstance(domain, str):
         return False
     if any(c in domain for c in ['\n', '\r', ' ', '\t', '/', '\\', '..', ';', '$', '`', '{', '}']):
         return False
     d = domain.strip().lower()
-    if len(d) > 253 or not DOMAIN_RE.fullmatch(d):
+    if '.' not in d or len(d) > 253 or not DOMAIN_RE.fullmatch(d):
         return False
     labels = d.rstrip('.').split('.')
-    return all(0 < len(label) <= 63 and not label.startswith('-') and not label.endswith('-')
-               for label in labels)
+    return len(labels) >= 2 and all(0 < len(label) <= 63 and not label.startswith('-') and not label.endswith('-')
+                                    for label in labels)
 
 def is_valid_target_host(host):
-    """严格校验后端目标主机格式，支持合法域名、IPv4 及 IPv6，严禁注入换行或分号（修复S8/N3）"""
+    """严格校验后端目标主机格式，支持合法域名、Docker 单标签服务名、localhost、IPv4 及 IPv6，严禁注入字符"""
     if not host or not isinstance(host, str):
         return False
     # 优先在原始字符串上校验恶意字符（防止 strip 吞噬结尾换行/回车）
     if any(c in host for c in ['\n', '\r', ';', '{', '}', ' ', '\t', '"', "'", '\\', '$', '`', '<', '>']):
         return False
     h = host.strip().strip("[]").lower()
-    if h == "localhost" or is_valid_domain(h):
+    if h == "localhost" or SINGLE_HOST_RE.fullmatch(h) or is_valid_domain(h):
         return True
     try:
         ipaddress.ip_address(h)
@@ -225,10 +260,10 @@ def get_server_public_ip():
             continue
     return ""
 
-def run_cmd_args(args):
-    # 安全地以列表形式调用命令，不经过 Shell
+def run_cmd_args(args, input_text=None):
+    # 安全地以列表形式调用命令，不经过 Shell（支持通过 stdin 传递敏感凭据，避免命令行参数明文暴露）
     try:
-        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        r = subprocess.run(args, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True, timeout=30)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired as exc:
@@ -263,102 +298,166 @@ def atomic_write_json(path, value, mode=0o600):
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
 
+def _read_json_file_safe(path, strict=False):
+    """安全读取 JSON 配置文件；若非空文件损坏则自动创建备份，strict=True 时拒绝静默回退为空字典防止抹空数据"""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        if os.path.getsize(path) == 0:
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON 根节点不是对象字典")
+        return parsed
+    except Exception as exc:
+        try:
+            bak_path = f"{path}.corrupt.{int(time.time())}.bak"
+            import shutil as _shutil
+            _shutil.copy2(path, bak_path)
+            os.chmod(bak_path, 0o600)
+            print(f"严重警告: 配置文件 {path} 读取/解析异常 ({exc})，已备份至 {bak_path}")
+        except Exception:
+            print(f"严重警告: 配置文件 {path} 读取/解析异常 ({exc})")
+        if strict:
+            raise RuntimeError(f"配置文件 {os.path.basename(path)} 解析失败，已中止写入以保护存量数据")
+        return None
+
+def _ensure_hosts_nat_loopback_async(kc_url):
+    """异步检测并补充云服务器公网 NAT 回环 /etc/hosts 映射，避免阻塞配置锁"""
+    if not kc_url or _in_test_env():
+        return
+    def _worker():
+        try:
+            import socket
+            _host = urlparse(kc_url).hostname
+            if _host and _host not in ('localhost', '127.0.0.1') and not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', _host):
+                _resolved = socket.gethostbyname(_host)
+                _pub = get_server_public_ip()
+                if _pub and _resolved == _pub:
+                    if os.path.exists('/etc/hosts') and os.access('/etc/hosts', os.W_OK):
+                        with open('/etc/hosts', 'r', encoding='utf-8', errors='ignore') as _hf:
+                            _hcontent = _hf.read()
+                        if not re.search(rf'(?:^|\s){re.escape(_host)}(?:\s|$)', _hcontent):
+                            with open('/etc/hosts', 'a', encoding='utf-8') as _hf:
+                                _hf.write(f"\n127.0.0.1 {_host}\n")
+                            print(f"已自动补充 /etc/hosts 回环映射: 127.0.0.1 -> {_host}")
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
 def load_config():
     global KEYCLOAK_URL, KEYCLOAK_ADMIN, KEYCLOAK_PASSWORD, KEYCLOAK_CONTAINER
     global ADMIN_USERNAME, ADMIN_PASSWORD
     global WEB_PORT, ONEPANEL_API_KEY, ONEPANEL_PORT
-    global CLOUDFLARE_API_TOKEN, CLOUDFLARE_SERVER_IP, CLOUDFLARE_PROXIED
+    global CLOUDFLARE_API_TOKEN, CLOUDFLARE_SERVER_IP, CLOUDFLARE_PROXIED, TRUSTED_PROXIES
     try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r") as f:
-                cfg = json.load(f)
-            
-            raw_password = cfg.get("keycloak_password", "")
-            raw_console_user = cfg.get("console_username", "admin").strip()
-            # 修复 N1：同时兼容读取 console_password 与 admin_password
-            raw_console_pwd = cfg.get("console_password", "") or cfg.get("admin_password", "")
-            raw_api_key = cfg.get("onepanel_api_key", "")
-            raw_cf_token = cfg.get("cloudflare_api_token", "")
-            
-            KEYCLOAK_PASSWORD = decrypt_val(raw_password)
-            ADMIN_USERNAME = raw_console_user or "admin"
-            if raw_console_pwd:
-                ADMIN_PASSWORD = decrypt_val(raw_console_pwd)
-            elif KEYCLOAK_PASSWORD:
-                ADMIN_PASSWORD = KEYCLOAK_PASSWORD
-            else:
-                # 若未单独配置密码，尝试从运行中的 Keycloak 容器环境变量嗅探初始管理员密码
+        if not os.path.exists(CONFIG_FILE):
+            return
+        with _data_lock:
+            cfg = _read_json_file_safe(CONFIG_FILE, strict=False)
+            if cfg is None:
+                return
+
+        raw_password = cfg.get("keycloak_password", "")
+        raw_console_user = cfg.get("console_username", "admin").strip()
+        # 修复 N1：同时兼容读取 console_password 与 admin_password
+        raw_console_pwd = cfg.get("console_password", "") or cfg.get("admin_password", "")
+        raw_api_key = cfg.get("onepanel_api_key", "")
+        raw_cf_token = cfg.get("cloudflare_api_token", "")
+
+        kc_password = decrypt_val(raw_password)
+        admin_username = raw_console_user or "admin"
+        if raw_console_pwd:
+            admin_password = decrypt_val(raw_console_pwd)
+        elif kc_password:
+            admin_password = kc_password
+        else:
+            # 锁外嗅探运行中的 Keycloak 容器初始管理员密码，避免阻塞 _data_lock
+            admin_password = ""
+            if not _in_test_env():
                 try:
                     rc_env, out_env, _ = run_cmd_args(["docker", "inspect", cfg.get("keycloak_container", "keycloak"), "--format", "{{range .Config.Env}}{{println .}}{{end}}"])
                     if rc_env == 0 and out_env:
                         for line in out_env.splitlines():
                             if line.startswith("KC_BOOTSTRAP_ADMIN_PASSWORD=") or line.startswith("KEYCLOAK_ADMIN_PASSWORD="):
-                                ADMIN_PASSWORD = line.split("=", 1)[1].strip()
+                                admin_password = line.split("=", 1)[1].strip()
                                 break
                 except Exception:
-                    ADMIN_PASSWORD = ""
+                    admin_password = ""
 
-            ONEPANEL_API_KEY = decrypt_val(raw_api_key)
-            CLOUDFLARE_API_TOKEN = decrypt_val(raw_cf_token)
-            CLOUDFLARE_SERVER_IP = cfg.get("cloudflare_server_ip", "")
-            CLOUDFLARE_PROXIED = bool(cfg.get("cloudflare_proxied", False))
-            
-            need_rewrite = False
-            if raw_password and not raw_password.startswith("gAAAA"):
-                cfg["keycloak_password"] = encrypt_val(raw_password)
-                need_rewrite = True
-            if raw_console_pwd and not raw_console_pwd.startswith("gAAAA"):
-                cfg["console_password"] = encrypt_val(raw_console_pwd)
-                cfg["admin_password"] = encrypt_val(raw_console_pwd)
-                need_rewrite = True
-            if raw_api_key and not raw_api_key.startswith("gAAAA"):
-                cfg["onepanel_api_key"] = encrypt_val(raw_api_key)
-                need_rewrite = True
-            if raw_cf_token and not raw_cf_token.startswith("gAAAA"):
-                cfg["cloudflare_api_token"] = encrypt_val(raw_cf_token)
-                need_rewrite = True
-                
-            raw_url = cfg.get("keycloak_url", "").strip()
-            if raw_url:
-                if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
-                    raw_url = "https://" + raw_url
-                raw_url = raw_url.rstrip("/")
+        onepanel_api_key = decrypt_val(raw_api_key)
+        cf_api_token = decrypt_val(raw_cf_token)
+        cf_server_ip = cfg.get("cloudflare_server_ip", "")
+        cf_proxied = bool(cfg.get("cloudflare_proxied", False))
+        raw_tp = cfg.get("trusted_proxies")
+        trusted_proxies = list(raw_tp) if isinstance(raw_tp, list) else []
+
+        need_rewrite = False
+        if raw_password and not raw_password.startswith("gAAAA"):
+            cfg["keycloak_password"] = encrypt_val(raw_password)
+            need_rewrite = True
+        if raw_console_pwd and not raw_console_pwd.startswith("gAAAA"):
+            cfg["console_password"] = encrypt_val(raw_console_pwd)
+            cfg["admin_password"] = encrypt_val(raw_console_pwd)
+            need_rewrite = True
+        if raw_api_key and not raw_api_key.startswith("gAAAA"):
+            cfg["onepanel_api_key"] = encrypt_val(raw_api_key)
+            need_rewrite = True
+        if raw_cf_token and not raw_cf_token.startswith("gAAAA"):
+            cfg["cloudflare_api_token"] = encrypt_val(raw_cf_token)
+            need_rewrite = True
+
+        raw_url = cfg.get("keycloak_url", "").strip()
+        if raw_url:
+            if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
+                raw_url = "https://" + raw_url
+            raw_url = raw_url.rstrip("/")
+
+        kc_admin = cfg.get("keycloak_admin", "")
+        kc_container = cfg.get("keycloak_container", "keycloak")
+        web_port = cfg.get("web_port", 8088)
+        onepanel_port = cfg.get("onepanel_port", 40455)
+
+        with _data_lock:
+            KEYCLOAK_PASSWORD = kc_password
+            ADMIN_USERNAME = admin_username
+            ADMIN_PASSWORD = admin_password
+            ONEPANEL_API_KEY = onepanel_api_key
+            CLOUDFLARE_API_TOKEN = cf_api_token
+            CLOUDFLARE_SERVER_IP = cf_server_ip
+            CLOUDFLARE_PROXIED = cf_proxied
+            TRUSTED_PROXIES = trusted_proxies
             KEYCLOAK_URL = raw_url
-            # 自动检测并修复云厂商公网 NAT 回环丢包问题（单测环境跳过，避免污染系统 /etc/hosts）
-            if KEYCLOAK_URL and not _in_test_env():
-                try:
-                    import socket
-                    _host = urlparse(KEYCLOAK_URL).hostname
-                    if _host and _host not in ('localhost', '127.0.0.1') and not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', _host):
-                        _resolved = socket.gethostbyname(_host)
-                        _pub = get_server_public_ip()
-                        if _resolved == _pub or _resolved.startswith('127.'):
-                            if os.path.exists('/etc/hosts') and os.access('/etc/hosts', os.W_OK):
-                                with open('/etc/hosts', 'r') as _hf:
-                                    _hcontent = _hf.read()
-                                if not re.search(rf'(?:^|\s){re.escape(_host)}(?:\s|$)', _hcontent):
-                                    with open('/etc/hosts', 'a') as _hf:
-                                        _hf.write(f"\n127.0.0.1 {_host}\n")
-                                    print(f"已自动补充 /etc/hosts 回环映射: 127.0.0.1 -> {_host}")
-                except Exception:
-                    pass
-            KEYCLOAK_ADMIN = cfg.get("keycloak_admin", "")
-            KEYCLOAK_CONTAINER = cfg.get("keycloak_container", "keycloak")
-            WEB_PORT = cfg.get("web_port", 8088)
-            ONEPANEL_PORT = cfg.get("onepanel_port", 40455)
-            
+            KEYCLOAK_ADMIN = kc_admin
+            KEYCLOAK_CONTAINER = kc_container
+            WEB_PORT = web_port
+            ONEPANEL_PORT = onepanel_port
             if need_rewrite:
                 atomic_write_json(CONFIG_FILE, cfg)
+
+        if raw_url and not _in_test_env():
+            _ensure_hosts_nat_loopback_async(raw_url)
     except Exception as e:
         print("加载配置失败:", str(e))
 
 load_config()
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 限制最大上传体积 32MB，防止超大请求体耗尽内存
+
+def _is_request_https():
+    """判断当前请求是否运行在 HTTPS / TLS 之下（兼容多级反向代理 X-Forwarded-Proto: https, http）"""
+    if request.is_secure:
+        return True
+    xfp = request.headers.get('X-Forwarded-Proto', '')
+    first_proto = xfp.split(',')[0].strip().lower() if xfp else ''
+    return first_proto == 'https'
+
 class RequestAwareSessionInterface(SecureCookieSessionInterface):
     def get_cookie_secure(self, app):
         # 反向代理终止 TLS 时依据其协议头设置 Secure；HTTP 直连仍可用于首次部署。
-        return request.is_secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+        return _is_request_https()
 
 app.session_interface = RequestAwareSessionInterface()
 # 修复：使用固定的或持久化的 secret_key，测试环境隔离且异常时显式生成临时密钥防止 session 不可用
@@ -381,10 +480,6 @@ except Exception as e:
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
-def _is_request_https():
-    """判断当前请求是否运行在 HTTPS / TLS 之下（支持直接 TLS 或反代 X-Forwarded-Proto 协议头）"""
-    return request.is_secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
-
 @app.after_request
 def set_csrf_cookie(response):
     """将 CSRF token 设置为非 HttpOnly Cookie，供前端 JS 读取并在 POST 请求中附带（Double Submit Cookie 模式）"""
@@ -392,13 +487,14 @@ def set_csrf_cookie(response):
         is_https = _is_request_https()
         cookie_kwargs = {
             'httponly': False,
-            'secure': is_https
+            'secure': is_https,
+            'path': '/'
         }
         try:
             response.set_cookie(
                 'csrf_token',
                 session['csrf_token'],
-                samesite='Strict',
+                samesite='Lax',
                 **cookie_kwargs
             )
         except TypeError:
@@ -449,7 +545,7 @@ def check_auth():
         # ─── 漏洞#9 修复：POST 写操作强制校验 CSRF token ───
         if request.method in ('POST', 'PUT', 'DELETE', 'PATCH'):
             session_token = session.get('csrf_token', '')
-            json_body = request.get_json(silent=True, force=True)
+            json_body = request.get_json(silent=True) if request.is_json else None
             json_csrf = json_body.get('_csrf_token', '') if isinstance(json_body, dict) else ''
             form_token = (request.form.get('_csrf_token', '') or
                           request.headers.get('X-CSRF-Token', '') or
@@ -494,15 +590,16 @@ def check_auth():
     return redirect(url_for('login_page', next=request.path))
 
 def _safe_redirect_url(next_url):
-    """漏洞#2 修复：安全过滤重定向 URL，防止 Open Redirect"""
-    if not next_url:
+    """漏洞#2 修复：安全过滤重定向 URL，防止 Open Redirect（包括反斜杠与双斜杠绕过）"""
+    if not next_url or not isinstance(next_url, str):
+        return '/'
+    if next_url.startswith('//') or '\\' in next_url or any(ord(ch) < 32 for ch in next_url):
         return '/'
     parsed = urlparse(next_url)
     # 拒绝含有 scheme 或 netloc 的 URL（如 //evil.com、https://evil.com、/\evil.com）
     if parsed.scheme or parsed.netloc:
         return '/'
-    # 必须以 / 开头且不含换行符（防 Header Injection）
-    if not next_url.startswith('/') or '\n' in next_url or '\r' in next_url:
+    if not next_url.startswith('/'):
         return '/'
     return next_url
 
@@ -624,8 +721,10 @@ def login_page():
             return redirect(next_url)
         else:
             _record_fail(client_ip)
+            if 'csrf_token' not in session:
+                session['csrf_token'] = secrets.token_hex(32)
             flash("用户名或密码错误", "danger")
-            return render_template('login.html', username=user, csrf_token='')
+            return render_template('login.html', username=user, csrf_token=session.get('csrf_token', ''))
 
     if session.get('logged_in') and session.get('user') == ADMIN_USERNAME:
         return redirect('/')
@@ -693,34 +792,35 @@ def check_domain_ssl_enabled(domain):
     return False
 
 def load_data():
-    """线程安全、纯净无副作用的数据读取函数（修复A2/A3）"""
+    """线程安全、纯净无副作用的数据读取函数；若文件损坏则自动备份并拒绝后续空字典抹盘"""
     with _data_lock:
         if os.path.exists(DATA_FILE):
-            try:
-                with open(DATA_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                for domain, auth in data.items():
-                    if isinstance(auth, dict):
-                        if 'client_secret' in auth:
-                            auth['client_secret'] = decrypt_val(auth['client_secret'])
-                        if 'cookie_secret' in auth:
-                            auth['cookie_secret'] = decrypt_val(auth['cookie_secret'])
-                        if 'target_host' not in auth:
-                            auth['target_host'] = '127.0.0.1'
-                        if 'target_port' not in auth:
-                            auth['target_port'] = auth.get('port') or 80
-                        if 'proxy_enabled' not in auth:
-                            auth['proxy_enabled'] = True
-                        if 'auth_enabled' not in auth:
-                            auth['auth_enabled'] = True
-                return data
-            except Exception as e:
-                print("加载数据失败:", str(e))
+            data = _read_json_file_safe(DATA_FILE, strict=False)
+            if data is None:
+                return {}
+            for domain, auth in data.items():
+                if isinstance(auth, dict):
+                    if 'client_secret' in auth:
+                        auth['client_secret'] = decrypt_val(auth['client_secret'])
+                    if 'cookie_secret' in auth:
+                        auth['cookie_secret'] = decrypt_val(auth['cookie_secret'])
+                    if 'target_host' not in auth:
+                        auth['target_host'] = '127.0.0.1'
+                    if 'target_port' not in auth:
+                        auth['target_port'] = auth.get('port') or 80
+                    if 'proxy_enabled' not in auth:
+                        auth['proxy_enabled'] = True
+                    if 'auth_enabled' not in auth:
+                        auth['auth_enabled'] = True
+            return data
         return {}
 
 def save_data(data):
-    """线程安全、原子写入并设置 600 权限的数据保存函数。"""
+    """线程安全、原子写入并设置 600 权限的数据保存函数（带损坏文件保护，防止异常回退空字典抹空线上数据）。"""
     with _data_lock:
+        if not data and os.path.exists(DATA_FILE) and os.path.getsize(DATA_FILE) > 4:
+            # 当传入空字典且磁盘存在非空数据时，校验磁盘文件并非因解析损坏导致的假空回退
+            _read_json_file_safe(DATA_FILE, strict=True)
         write_data = copy.deepcopy(data)
         for domain, auth in write_data.items():
             if isinstance(auth, dict):
@@ -1140,9 +1240,7 @@ def _fetch_all_keycloak_items(endpoint, params=None, page_size=200, max_pages=50
         page_params["max"] = page_size
         chunk, code, err = call_keycloak_api(endpoint, "GET", params=page_params)
         if code != 200 or not isinstance(chunk, list):
-            if first == 0:
-                return None, code, err
-            break
+            return None, code, err
         all_items.extend(chunk)
         if len(chunk) < page_size:
             break
@@ -1248,10 +1346,19 @@ def setup_keycloak_adaptive_sso_flow():
                     _HTTP_SESSION.put(f"{req_actions_url}/{action['alias']}", headers=headers, json=action, timeout=6)
                     break
 
+        def _get_json_list(url):
+            r = _HTTP_SESSION.get(url, headers=headers, timeout=6)
+            if r.status_code == 200:
+                body = r.json()
+                if isinstance(body, list):
+                    return body
+            return None
+
         # 3. 创建/校验 passkey-only-browser 纯免密流 (Cookie ALTERNATIVE + WebAuthn ALTERNATIVE，物理彻底拔除密码表单)
-        flows = _HTTP_SESSION.get(f"{auth_api}/flows", headers=headers, timeout=6).json()
-        if not isinstance(flows, list):
-            flows = []
+        flows = _get_json_list(f"{auth_api}/flows")
+        if flows is None:
+            log("警告: 查询 Keycloak authentication/flows 失败，中止认证流配置")
+            return {}
 
         pk_flow = next((f for f in flows if f.get("alias") == "passkey-only-browser"), None)
         if not pk_flow:
@@ -1265,24 +1372,22 @@ def setup_keycloak_adaptive_sso_flow():
             _HTTP_SESSION.post(f"{auth_api}/flows/passkey-only-browser/executions/execution", headers=headers, json={"provider": "auth-cookie"}, timeout=6)
             _HTTP_SESSION.post(f"{auth_api}/flows/passkey-only-browser/executions/execution", headers=headers, json={"provider": "webauthn-authenticator-passwordless"}, timeout=6)
         
-        # 严谨设置 requirement：同级全部为 ALTERNATIVE，避免 Keycloak 引擎因同级 REQUIRED 忽略 auth-cookie
-        try:
-            for ex in _HTTP_SESSION.get(f"{auth_api}/flows/passkey-only-browser/executions", headers=headers, timeout=6).json():
+        # 严谨设置 requirement：同级全部为 ALTERNATIVE，避免 Keycloak 引擎因同级 REQUIRED/DISABLED 忽略 auth-cookie
+        pk_execs = _get_json_list(f"{auth_api}/flows/passkey-only-browser/executions") or []
+        for ex in pk_execs:
+            if ex.get("requirement") != "ALTERNATIVE":
                 ex["requirement"] = "ALTERNATIVE"
-                _HTTP_SESSION.put(f"{auth_api}/flows/passkey-only-browser/executions", headers=headers, json=ex, timeout=6)
-        except Exception:
-            pass
+                r_put = _HTTP_SESSION.put(f"{auth_api}/flows/passkey-only-browser/executions", headers=headers, json=ex, timeout=6)
+                if r_put.status_code not in (200, 202, 204):
+                    log(f"警告: 更新 passkey-only-browser 执行器状态返回 HTTP {r_put.status_code}")
 
         # 4. 创建/更新 global-sso-browser 流 (Cookie + Forms + Passkey 混合免密模式)
-        flows = _HTTP_SESSION.get(f"{auth_api}/flows", headers=headers, timeout=6).json()
-        if not isinstance(flows, list):
-            flows = []
+        flows = _get_json_list(f"{auth_api}/flows") or []
 
         existing_global_flow = next((f for f in flows if f.get("alias") == "global-sso-browser"), None)
+        cur_execs = []
         if existing_global_flow:
-            cur_execs = _HTTP_SESSION.get(f"{auth_api}/flows/global-sso-browser/executions", headers=headers, timeout=6).json()
-            if not isinstance(cur_execs, list):
-                cur_execs = []
+            cur_execs = _get_json_list(f"{auth_api}/flows/global-sso-browser/executions") or []
             top_providers = [e.get("displayName") or e.get("providerId") for e in cur_execs if e.get("level") == 0]
             if len(top_providers) != 3 or any(e.get("requirement") == "CONDITIONAL" for e in cur_execs):
                 for e in reversed(cur_execs):
@@ -1290,8 +1395,8 @@ def setup_keycloak_adaptive_sso_flow():
                     if eid:
                         try:
                             _HTTP_SESSION.delete(f"{auth_api}/executions/{eid}", headers=headers, timeout=6)
-                        except Exception:
-                            pass
+                        except Exception as del_ex:
+                            log(f"清理旧认证流执行器提示: {del_ex}")
                 cur_execs = []
 
         if not existing_global_flow or (existing_global_flow and not cur_execs):
@@ -1314,17 +1419,15 @@ def setup_keycloak_adaptive_sso_flow():
             _HTTP_SESSION.post(f"{auth_api}/flows/global-sso-forms/executions/execution", headers=headers, json={"provider": "auth-username-password-form"}, timeout=6)
             _HTTP_SESSION.post(f"{auth_api}/flows/global-sso-browser/executions/execution", headers=headers, json={"provider": "webauthn-authenticator-passwordless"}, timeout=6)
 
-            for ex in _HTTP_SESSION.get(f"{auth_api}/flows/global-sso-browser/executions", headers=headers, timeout=6).json():
+            for ex in (_get_json_list(f"{auth_api}/flows/global-sso-browser/executions") or []):
                 ex["requirement"] = "ALTERNATIVE"
                 _HTTP_SESSION.put(f"{auth_api}/flows/global-sso-browser/executions", headers=headers, json=ex, timeout=6)
 
-            for ex in _HTTP_SESSION.get(f"{auth_api}/flows/global-sso-forms/executions", headers=headers, timeout=6).json():
+            for ex in (_get_json_list(f"{auth_api}/flows/global-sso-forms/executions") or []):
                 ex["requirement"] = "REQUIRED"
                 _HTTP_SESSION.put(f"{auth_api}/flows/global-sso-forms/executions", headers=headers, json=ex, timeout=6)
 
-        flows = _HTTP_SESSION.get(f"{auth_api}/flows", headers=headers, timeout=6).json()
-        if not isinstance(flows, list):
-            flows = []
+        flows = _get_json_list(f"{auth_api}/flows") or []
 
         # 5. 创建/校验 password-only-browser 纯密码流 (Cookie ALTERNATIVE + Username/Password 表单 ALTERNATIVE，不含 WebAuthn)
         pw_flow = next((f for f in flows if f.get("alias") == "password-only-browser"), None)
@@ -1345,14 +1448,14 @@ def setup_keycloak_adaptive_sso_flow():
             }, timeout=6)
             _HTTP_SESSION.post(f"{auth_api}/flows/password-only-forms/executions/execution", headers=headers, json={"provider": "auth-username-password-form"}, timeout=6)
 
-            for ex in _HTTP_SESSION.get(f"{auth_api}/flows/password-only-browser/executions", headers=headers, timeout=6).json():
+            for ex in (_get_json_list(f"{auth_api}/flows/password-only-browser/executions") or []):
                 ex["requirement"] = "ALTERNATIVE"
                 _HTTP_SESSION.put(f"{auth_api}/flows/password-only-browser/executions", headers=headers, json=ex, timeout=6)
-            for ex in _HTTP_SESSION.get(f"{auth_api}/flows/password-only-forms/executions", headers=headers, timeout=6).json():
+            for ex in (_get_json_list(f"{auth_api}/flows/password-only-forms/executions") or []):
                 ex["requirement"] = "REQUIRED"
                 _HTTP_SESSION.put(f"{auth_api}/flows/password-only-forms/executions", headers=headers, json=ex, timeout=6)
 
-        flows = _HTTP_SESSION.get(f"{auth_api}/flows", headers=headers, timeout=6).json()
+        flows = _get_json_list(f"{auth_api}/flows") or []
         hybrid_f = next((f for f in flows if f.get("alias") == "global-sso-browser"), None)
         pk_f = next((f for f in flows if f.get("alias") == "passkey-only-browser"), None)
         pw_f = next((f for f in flows if f.get("alias") == "password-only-browser"), None)
@@ -1403,12 +1506,18 @@ def sync_site_policy_to_keycloak_theme():
         except Exception:
             pass
             
-        # 3. 实时复制进运行中的 Keycloak 容器主题静态资源目录
-        run_cmd_args([
-            "docker", "cp",
-            nginx_policy_file,
-            f"{KEYCLOAK_CONTAINER}:/opt/keycloak/themes/apple/login/resources/site-policy.json"
-        ])
+        # 3. 若容器尚未安装 apple 主题但本地主题包完备，先自动补齐整个主题目录，再同步最新 site-policy.json
+        if not _in_test_env():
+            local_apple_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'themes', 'apple')
+            chk_rc, _, _ = run_cmd_args(["docker", "exec", KEYCLOAK_CONTAINER, "test", "-f", "/opt/keycloak/themes/apple/login/theme.properties"])
+            if chk_rc != 0 and os.path.isdir(local_apple_dir):
+                run_cmd_args(["docker", "exec", KEYCLOAK_CONTAINER, "mkdir", "-p", "/opt/keycloak/themes"])
+                run_cmd_args(["docker", "cp", local_apple_dir, f"{KEYCLOAK_CONTAINER}:/opt/keycloak/themes/"])
+            run_cmd_args([
+                "docker", "cp",
+                nginx_policy_file,
+                f"{KEYCLOAK_CONTAINER}:/opt/keycloak/themes/apple/login/resources/site-policy.json"
+            ])
         log(f"已同步站点登录策略至 Keycloak 主题: {list(policy.keys())}")
         return True
     except Exception as e:
@@ -1416,7 +1525,7 @@ def sync_site_policy_to_keycloak_theme():
         return False
 
 
-# ─── 路径 B：分类聚合双 SSO 代理服务常量 ───
+# ─── 路径 B：分类聚合三 SSO 代理服务常量（4180 混合 / 4181 纯 Passkey / 4182 纯密码物理流隔离）───
 GLOBAL_SSO_PORT = 4180
 GLOBAL_SSO_CLIENT_ID = "global-sso"
 GLOBAL_SSO_CONTAINER = "oauth2-proxy-sso"
@@ -1425,14 +1534,29 @@ GLOBAL_PASSKEY_SSO_PORT = 4181
 GLOBAL_PASSKEY_SSO_CLIENT_ID = "global-sso-passkey"
 GLOBAL_PASSKEY_SSO_CONTAINER = "oauth2-proxy-passkey-sso"
 
-def get_domain_sso_port(site_data):
-    """根据站点的认证策略，自动分流到对应的 SSO 代理端口 (4181: 纯Passkey, 4180: 混合/密码)"""
+GLOBAL_PASSWORD_SSO_PORT = 4182
+GLOBAL_PASSWORD_SSO_CLIENT_ID = "global-sso-password"
+GLOBAL_PASSWORD_SSO_CONTAINER = "oauth2-proxy-password-sso"
+
+ALL_GLOBAL_SSO_CLIENTS = (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID, GLOBAL_PASSWORD_SSO_CLIENT_ID)
+ALL_GLOBAL_SSO_CONTAINERS = (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER, GLOBAL_PASSWORD_SSO_CONTAINER)
+ALL_GLOBAL_SSO_PORTS = (GLOBAL_SSO_PORT, GLOBAL_PASSKEY_SSO_PORT, GLOBAL_PASSWORD_SSO_PORT)
+
+def get_domain_sso_profile(site_data):
+    """根据站点认证策略返回 (port, client_id, container_name)，实现混合/纯Passkey/纯密码后端流物理隔离"""
     if isinstance(site_data, dict):
         allow_pk = site_data.get('allow_passkey', True) is not False
         allow_pwd = site_data.get('allow_password', True) is not False
         if allow_pk and not allow_pwd:
-            return GLOBAL_PASSKEY_SSO_PORT  # 4181 Passkey 专用代理端口
-    return GLOBAL_SSO_PORT  # 4180 混合/密码代理池
+            return GLOBAL_PASSKEY_SSO_PORT, GLOBAL_PASSKEY_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CONTAINER
+        if not allow_pk and allow_pwd:
+            return GLOBAL_PASSWORD_SSO_PORT, GLOBAL_PASSWORD_SSO_CLIENT_ID, GLOBAL_PASSWORD_SSO_CONTAINER
+    return GLOBAL_SSO_PORT, GLOBAL_SSO_CLIENT_ID, GLOBAL_SSO_CONTAINER
+
+def get_domain_sso_port(site_data):
+    """根据站点的认证策略，自动分流到对应的 SSO 代理端口 (4181: 纯Passkey, 4182: 纯密码, 4180: 混合)"""
+    port, _, _ = get_domain_sso_profile(site_data)
+    return port
 
 def get_root_domain(domain):
     """从域名中提取用于 SSO Cookie 共享的根域 (如 ips.abab.pw -> .abab.pw)"""
@@ -1511,8 +1635,18 @@ def get_all_cookie_and_whitelist_domains(data=None, extra_domain=None):
     return ",".join(sorted(list(cookie_domains))), ",".join(sorted(list(whitelist_domains)))
 
 
+def _kcadm_login(admin_user, admin_pass):
+    """通过标准输入向 kcadm.sh 传递密码，禁止使用 --password 命令行明文参数暴露给 ps aux"""
+    return run_cmd_args([
+        "docker", "exec", "-i", KEYCLOAK_CONTAINER,
+        "/opt/keycloak/bin/kcadm.sh", "config", "credentials",
+        "--server", "http://localhost:8080",
+        "--realm", "master",
+        "--user", admin_user
+    ], input_text=f"{admin_pass}\n")
+
 def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domains, extra_domain=None, extra_ssl_enabled=None):
-    """通用同步 Keycloak 客户端 (支持 global-sso 与 global-sso-passkey)"""
+    """通用同步 Keycloak 客户端 (支持 global-sso / global-sso-passkey / global-sso-password)"""
     admin_user, admin_pass, _ = get_keycloak_admin_credentials()
     if not admin_pass:
         return False, "未获取到 Keycloak 管理员密码", ""
@@ -1520,27 +1654,22 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
         return False, "未找到对应的 Keycloak 浏览器认证流，拒绝使用默认流启动代理客户端", ""
 
     # config.json 读写与 _save_settings_from_dict 共用 _data_lock，避免并发互相覆盖 secret
-    with _data_lock:
-        cfg = {}
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, 'r') as f:
-                    cfg = json.load(f)
-            except Exception:
-                pass
+    try:
+        with _data_lock:
+            cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
 
-        client_secret = ""
-        raw_sec = cfg.get(secret_cfg_key, "")
-        if raw_sec:
-            client_secret = decrypt_val(raw_sec, fallback_empty=True)
+            client_secret = ""
+            raw_sec = cfg.get(secret_cfg_key, "")
+            if raw_sec:
+                client_secret = decrypt_val(raw_sec, fallback_empty=True)
 
-        if not client_secret:
-            client_secret = generate_secret(32)
-            cfg[secret_cfg_key] = encrypt_val(client_secret)
-            try:
+            if not client_secret:
+                client_secret = generate_secret(32)
+                cfg[secret_cfg_key] = encrypt_val(client_secret)
                 atomic_write_json(CONFIG_FILE, cfg)
-            except Exception:
-                pass
+    except Exception as e:
+        log(f"读取或保存 SSO 客户端密钥配置失败: {e}")
+        return False, "读取或保存 SSO 配置文件失败，请检查文件权限与格式", ""
 
     domains = list(target_domains)
     if extra_domain and extra_domain not in domains:
@@ -1554,14 +1683,15 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
         if d:
             site = site_data.get(d, {})
             ssl_enabled = site.get('ssl_enabled') if d in site_data else extra_ssl_enabled
-            schemes = ("https",) if ssl_enabled is True else (("http",) if ssl_enabled is False else ("http", "https"))
+            # 当站点尚未在本机开启 1Panel SSL（如前置 Cloudflare CDN 终止 TLS 或准备升级 HTTPS）时同时允许 http 与 https 回调
+            schemes = ("https",) if ssl_enabled is True else ("http", "https")
             for scheme in schemes:
                 r_uris.append(f"{scheme}://{d}/oauth2/callback")
                 web_origins.add(f"{scheme}://{d}")
 
     unique_r_uris = sorted(list(set(filter(None, r_uris))))
 
-    # 优先通过 Keycloak Admin REST API 查找并更新/创建客户端
+    # 优先通过 Keycloak Admin REST API 查找并更新/创建客户端（含 post.logout.redirect.uris=+ 确保 403 切换账号注销正常跳转）
     try:
         clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
         client_payload = {
@@ -1573,7 +1703,10 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
             "standardFlowEnabled": True,
             "directAccessGrantsEnabled": False,
             "redirectUris": unique_r_uris,
-            "webOrigins": sorted(web_origins)
+            "webOrigins": sorted(web_origins),
+            "attributes": {
+                "post.logout.redirect.uris": "+"
+            }
         }
         if flow_id:
             client_payload["authenticationFlowBindingOverrides"] = {"browser": flow_id}
@@ -1581,6 +1714,11 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
         if code == 200 and isinstance(clients_res, list) and clients_res:
             cid = clients_res[0].get("id")
             if cid:
+                existing_attrs = clients_res[0].get("attributes")
+                if isinstance(existing_attrs, dict):
+                    merged_attrs = dict(existing_attrs)
+                    merged_attrs["post.logout.redirect.uris"] = "+"
+                    client_payload["attributes"] = merged_attrs
                 u_data, u_code, _ = call_keycloak_api(f"clients/{cid}", "PUT", json_data=client_payload)
                 if u_code in (200, 204):
                     log(f"Keycloak 客户端 {client_id} (流: {flow_id}) 已通过 REST API 成功同步更新")
@@ -1593,15 +1731,8 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
     except Exception as e:
         log(f"通过 REST API 同步 Keycloak 客户端 {client_id} 异常: {e}")
 
-    # Fallback: 使用 docker exec kcadm.sh
-    run_cmd_args([
-        "docker", "exec", KEYCLOAK_CONTAINER,
-        "/opt/keycloak/bin/kcadm.sh", "config", "credentials",
-        "--server", "http://localhost:8080",
-        "--realm", "master",
-        "--user", admin_user,
-        "--password", admin_pass
-    ])
+    # Fallback: 使用 docker exec -i kcadm.sh（密码经 stdin 传入，命令行不出现明文密码）
+    _kcadm_login(admin_user, admin_pass)
     uuid_rc, uuid_out, _ = run_cmd_args([
         "docker", "exec", KEYCLOAK_CONTAINER,
         "/opt/keycloak/bin/kcadm.sh", "get", "clients",
@@ -1626,7 +1757,8 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
             "-s", "standardFlowEnabled=true",
             "-s", "directAccessGrantsEnabled=false",
             "-s", f"redirectUris={redirect_uris_json}",
-            "-s", f"webOrigins={json.dumps(sorted(web_origins))}"
+            "-s", f"webOrigins={json.dumps(sorted(web_origins))}",
+            "-s", 'attributes."post.logout.redirect.uris"=+'
         ]
         if flow_id:
             up_args.extend(["-s", f"authenticationFlowBindingOverrides={{\"browser\":\"{flow_id}\"}}"])
@@ -1645,7 +1777,8 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
             "-s", "standardFlowEnabled=true",
             "-s", "directAccessGrantsEnabled=false",
             "-s", f"redirectUris={redirect_uris_json}",
-            "-s", f"webOrigins={json.dumps(sorted(web_origins))}"
+            "-s", f"webOrigins={json.dumps(sorted(web_origins))}",
+            "-s", 'attributes."post.logout.redirect.uris"=+'
         ]
         if flow_id:
             create_args.extend(["-s", f"authenticationFlowBindingOverrides={{\"browser\":\"{flow_id}\"}}"])
@@ -1659,216 +1792,293 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
 
 
 def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True):
-    """启动或重载指定的 oauth2-proxy 常驻代理容器服务"""
-    _, _, kc_issuer_base = get_keycloak_admin_credentials()
-    rollback_name = f"{container_name}-rollback-{int(time.time())}"
-    old_rc, _, _ = run_cmd_args(["docker", "inspect", "--format", "{{.Id}}", container_name])
-    old_container_saved = old_rc == 0
-    if old_container_saved:
-        stop_rc, _, stop_err = run_cmd_args(["docker", "stop", container_name])
-        rename_rc, _, rename_err = run_cmd_args(["docker", "rename", container_name, rollback_name])
-        if stop_rc != 0 or rename_rc != 0:
-            if rename_rc == 0:
-                run_cmd_args(["docker", "rename", rollback_name, container_name])
-            run_cmd_args(["docker", "start", container_name])
-            return False, f"无法安全替换代理容器，旧容器已保留: {stop_err or rename_err}"
+    """启动或重载指定的 oauth2-proxy 常驻代理容器服务（串行加锁、按客户端隔离 Cookie 名、--env-file 防密码泄露）"""
+    with _sso_container_lock:
+        _, _, kc_issuer_base = get_keycloak_admin_credentials()
+        rollback_name = f"{container_name}-rollback-{int(time.time())}"
+        old_rc, _, _ = run_cmd_args(["docker", "inspect", "--format", "{{.Id}}", container_name])
+        if old_rc != 0:
+            # 自愈保护：若上次异常中断导致正式容器缺失但残留 rollback 容器，先自动扶正
+            rb_rc, rb_out, _ = run_cmd_args(["docker", "ps", "-a", "--filter", f"name=^/{container_name}-rollback-", "--format", "{{.Names}}"])
+            if rb_rc == 0 and rb_out.strip():
+                orphan_rb = sorted(rb_out.strip().splitlines())[-1].strip()
+                if orphan_rb:
+                    run_cmd_args(["docker", "rename", orphan_rb, container_name])
+                    run_cmd_args(["docker", "start", container_name])
+                    old_rc = 0
 
-    run_args = [
-        "docker", "run", "-d",
-        "--name", container_name,
-        "--restart", "always",
-        "--network", "host",
-        "-e", "OAUTH2_PROXY_PROVIDER=oidc",
-        "-e", f"OAUTH2_PROXY_OIDC_ISSUER_URL={kc_issuer_base}/realms/master",
-        "-e", f"OAUTH2_PROXY_CLIENT_ID={client_id}",
-        "-e", f"OAUTH2_PROXY_CLIENT_SECRET={client_secret}",
-        "-e", "OAUTH2_PROXY_COOKIE_NAME=_auth_sso",
-        "-e", f"OAUTH2_PROXY_COOKIE_SECRET={cookie_secret}",
-        "-e", f"OAUTH2_PROXY_COOKIE_SECURE={'true' if cookie_secure else 'false'}",
-        "-e", f"OAUTH2_PROXY_COOKIE_DOMAINS={cookie_domains_str}",
-        "-e", "OAUTH2_PROXY_COOKIE_SAMESITE=lax",
-        "-e", "OAUTH2_PROXY_COOKIE_REFRESH=1m",
-        "-e", "OAUTH2_PROXY_COOKIE_EXPIRE=12h",
-        "-e", "OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST=true",
-        "-e", "OAUTH2_PROXY_APPROVAL_PROMPT=",
-        "-e", f"OAUTH2_PROXY_WHITELIST_DOMAINS={safe_whitelist}",
-        "-e", "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true",
-        "-e", "OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256",
-        "-e", "OAUTH2_PROXY_SCOPE=openid email profile",
-        "-e", "OAUTH2_PROXY_EMAIL_DOMAINS=*",
-        "-e", "OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true",
-        "-e", "OAUTH2_PROXY_OIDC_EMAIL_CLAIM=preferred_username",
-        "-e", "OAUTH2_PROXY_USER_ID_CLAIM=preferred_username",
-        "-e", "OAUTH2_PROXY_SET_XAUTHREQUEST=true",
-        "-e", "OAUTH2_PROXY_PASS_ACCESS_TOKEN=true",
-        "-e", "OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=true",
-        "-e", "OAUTH2_PROXY_REVERSE_PROXY=true",
-        "-e", f"OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:{port}",
-        "quay.io/oauth2-proxy/oauth2-proxy:v7.6.0"
-    ]
-
-    rc, out, err_out = run_cmd_args(run_args)
-    if rc != 0:
+        old_container_saved = old_rc == 0
         if old_container_saved:
-            run_cmd_args(["docker", "rm", "-f", container_name])
-            run_cmd_args(["docker", "rename", rollback_name, container_name])
-            run_cmd_args(["docker", "start", container_name])
-        safe_err = re.sub(r'(secret|password|key|token)=[^\s,\]]+', r'\1=***', err_out.strip(), flags=re.IGNORECASE)
-        log(f"代理容器 {container_name} 启动失败: {safe_err}")
-        return False, f"代理容器 {container_name} 启动失败: {safe_err}"
+            stop_rc, _, stop_err = run_cmd_args(["docker", "stop", container_name])
+            rename_rc, _, rename_err = run_cmd_args(["docker", "rename", container_name, rollback_name])
+            if stop_rc != 0 or rename_rc != 0:
+                if rename_rc == 0:
+                    run_cmd_args(["docker", "rename", rollback_name, container_name])
+                run_cmd_args(["docker", "start", container_name])
+                return False, f"无法安全替换代理容器，旧容器已保留: {stop_err or rename_err}"
 
-    # 至少确认新代理端口已开始监听；否则恢复上一个可用容器。
-    import socket as _socket
-    healthy = False
-    for _ in range(10):
+        # 核心修复 #01 / #07：为 4180 (global-sso)、4181 (global-sso-passkey)、4182 (global-sso-password) 物理隔离 Cookie 名称
+        if client_id == GLOBAL_PASSKEY_SSO_CLIENT_ID:
+            cookie_name = "_auth_sso_pk"
+        elif client_id == GLOBAL_PASSWORD_SSO_CLIENT_ID:
+            cookie_name = "_auth_sso_pw"
+        else:
+            cookie_name = "_auth_sso"
+        env_lines = [
+            "OAUTH2_PROXY_PROVIDER=oidc",
+            f"OAUTH2_PROXY_OIDC_ISSUER_URL={kc_issuer_base}/realms/master",
+            f"OAUTH2_PROXY_CLIENT_ID={client_id}",
+            f"OAUTH2_PROXY_CLIENT_SECRET={client_secret}",
+            f"OAUTH2_PROXY_COOKIE_NAME={cookie_name}",
+            f"OAUTH2_PROXY_COOKIE_SECRET={cookie_secret}",
+            f"OAUTH2_PROXY_COOKIE_SECURE={'true' if cookie_secure else 'false'}",
+            f"OAUTH2_PROXY_COOKIE_DOMAINS={cookie_domains_str}",
+            "OAUTH2_PROXY_COOKIE_SAMESITE=lax",
+            "OAUTH2_PROXY_COOKIE_REFRESH=15m",
+            "OAUTH2_PROXY_COOKIE_EXPIRE=12h",
+            "OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST=false",
+            "OAUTH2_PROXY_COOKIE_CSRF_EXPIRE=15m",
+            "OAUTH2_PROXY_APPROVAL_PROMPT=",
+            f"OAUTH2_PROXY_WHITELIST_DOMAINS={safe_whitelist}",
+            "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true",
+            "OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256",
+            "OAUTH2_PROXY_SCOPE=openid email profile",
+            "OAUTH2_PROXY_EMAIL_DOMAINS=*",
+            "OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true",
+            "OAUTH2_PROXY_OIDC_EMAIL_CLAIM=preferred_username",
+            "OAUTH2_PROXY_SET_XAUTHREQUEST=true",
+            "OAUTH2_PROXY_PASS_ACCESS_TOKEN=false",
+            "OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=false",
+            "OAUTH2_PROXY_REVERSE_PROXY=true",
+            f"OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:{port}",
+        ]
+
+        env_file_path = None
         try:
-            with _socket.create_connection(("127.0.0.1", int(port)), timeout=1):
-                healthy = True
-                break
-        except OSError:
-            time.sleep(1)
-    if not healthy:
-        run_cmd_args(["docker", "rm", "-f", container_name])
-        if old_container_saved:
-            run_cmd_args(["docker", "rename", rollback_name, container_name])
-            run_cmd_args(["docker", "start", container_name])
-        return False, f"代理容器 {container_name} 启动后端口 {port} 未就绪，已恢复旧容器（如有）"
-    if old_container_saved:
-        run_cmd_args(["docker", "rm", "-f", rollback_name])
+            env_dir = os.path.dirname(CONFIG_FILE) if os.path.isdir(os.path.dirname(CONFIG_FILE)) else "/tmp"
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=env_dir, prefix=".sso-env-", delete=False) as ef:
+                env_file_path = ef.name
+                ef.write("\n".join(env_lines) + "\n")
+                ef.flush()
+            os.chmod(env_file_path, 0o600)
 
-    log(f"代理容器 {container_name} (127.0.0.1:{port}, 客户端: {client_id}) 已成功就绪")
-    return True, ""
+            run_args = [
+                "docker", "run", "-d",
+                "--name", container_name,
+                "--restart", "always",
+                "--network", "host",
+                "--env-file", env_file_path,
+                "quay.io/oauth2-proxy/oauth2-proxy:v7.6.0"
+            ]
+            rc, out, err_out = run_cmd_args(run_args)
+        finally:
+            if env_file_path and os.path.exists(env_file_path):
+                try:
+                    os.unlink(env_file_path)
+                except OSError:
+                    pass
+
+        if rc != 0:
+            if old_container_saved:
+                run_cmd_args(["docker", "rm", "-f", container_name])
+                run_cmd_args(["docker", "rename", rollback_name, container_name])
+                run_cmd_args(["docker", "start", container_name])
+            safe_err = re.sub(r'(secret|password|key|token)=[^\s,\]]+', r'\1=***', err_out.strip(), flags=re.IGNORECASE)
+            log(f"代理容器 {container_name} 启动失败: {safe_err}")
+            return False, f"代理容器 {container_name} 启动失败: {safe_err}"
+
+        # 至少确认新代理端口已开始监听；否则恢复上一个可用容器。
+        import socket as _socket
+        healthy = False
+        for _ in range(10):
+            try:
+                with _socket.create_connection(("127.0.0.1", int(port)), timeout=1):
+                    healthy = True
+                    break
+            except OSError:
+                time.sleep(1)
+        if not healthy:
+            run_cmd_args(["docker", "rm", "-f", container_name])
+            if old_container_saved:
+                run_cmd_args(["docker", "rename", rollback_name, container_name])
+                run_cmd_args(["docker", "start", container_name])
+            return False, f"代理容器 {container_name} 启动后端口 {port} 未就绪，已恢复旧容器（如有）"
+        if old_container_saved:
+            run_cmd_args(["docker", "rm", "-f", rollback_name])
+
+        log(f"代理容器 {container_name} (127.0.0.1:{port}, 客户端: {client_id}) 已成功就绪")
+        return True, ""
 
 
 def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra_allow_passkey=True, extra_allow_password=True):
-    """【路径B 架构核心】启动并维护双代理池服务 (4180混合池 + 4181真·纯Passkey池)，实现全站SSO共享与按站点物理隔离"""
-    flows_map = setup_keycloak_adaptive_sso_flow()
-    hybrid_flow_id = flows_map.get("hybrid")
-    passkey_flow_id = flows_map.get("passkey_only")
+    """【路径B 架构核心】启动并维护分类 SSO 代理池服务 (4180混合池 + 4181纯Passkey池 + 4182按需纯密码池)，全程互斥加锁防并发冲突"""
+    with _sso_container_lock:
+        flows_map = setup_keycloak_adaptive_sso_flow()
+        hybrid_flow_id = flows_map.get("hybrid")
+        passkey_flow_id = flows_map.get("passkey_only")
+        password_flow_id = flows_map.get("password_only")
 
-    data = load_data()
-    ssl_states = [bool(v.get('ssl_enabled')) for v in data.values() if isinstance(v, dict)]
-    if extra_domain and extra_domain not in data:
-        ssl_states.append(bool(extra_ssl_enabled))
-    cookie_secure = bool(ssl_states) and all(ssl_states)
-    if ssl_states and any(ssl_states) and not all(ssl_states):
-        log("安全提示: 当前存在未启用 HTTPS 的纳管站点，共享 SSO Cookie Secure 标志暂设为 false；建议为所有站点开启 HTTPS。")
-    hybrid_domains = []
-    passkey_domains = []
+        data = load_data()
+        ssl_states = [bool(v.get('ssl_enabled') or CLOUDFLARE_PROXIED) for v in data.values() if isinstance(v, dict)]
+        if extra_domain and extra_domain not in data:
+            ssl_states.append(bool(extra_ssl_enabled or CLOUDFLARE_PROXIED))
+        cookie_secure = bool(ssl_states) and all(ssl_states)
+        if ssl_states and any(ssl_states) and not all(ssl_states):
+            log("安全提示: 当前存在未启用 HTTPS 的纳管站点，代理容器 Cookie Secure 标志暂由 OpenResty 按 $real_proto 动态补齐；建议为所有站点开启 HTTPS。")
+        hybrid_domains = []
+        passkey_domains = []
+        password_domains = []
 
-    for d, auth in data.items():
-        if not isinstance(auth, dict):
-            continue
-        allow_pk = auth.get('allow_passkey', True) is not False
-        allow_pwd = auth.get('allow_password', True) is not False
-        if allow_pk and not allow_pwd:
-            passkey_domains.append(d)
+        for d, auth in data.items():
+            if not isinstance(auth, dict):
+                continue
+            allow_pk = auth.get('allow_passkey', True) is not False
+            allow_pwd = auth.get('allow_password', True) is not False
+            if allow_pk and not allow_pwd:
+                passkey_domains.append(d)
+            elif not allow_pk and allow_pwd:
+                password_domains.append(d)
+            else:
+                hybrid_domains.append(d)
+
+        extra_is_pure_pk = (extra_allow_passkey is not False) and (extra_allow_password is False)
+        extra_is_pure_pw = (extra_allow_passkey is False) and (extra_allow_password is not False)
+        if extra_domain and extra_domain not in hybrid_domains and extra_domain not in passkey_domains and extra_domain not in password_domains:
+            if extra_is_pure_pk:
+                passkey_domains.append(extra_domain)
+            elif extra_is_pure_pw:
+                password_domains.append(extra_domain)
+            else:
+                hybrid_domains.append(extra_domain)
+
+        # 1. 同步混合 SSO 客户端 (global-sso -> global-sso-browser 流)
+        ok1, err1, sec_hybrid = _ensure_specific_sso_client(
+            client_id=GLOBAL_SSO_CLIENT_ID,
+            flow_id=hybrid_flow_id,
+            secret_cfg_key="global_sso_client_secret",
+            target_domains=hybrid_domains,
+            extra_domain=extra_domain if (not extra_is_pure_pk and not extra_is_pure_pw) else None,
+            extra_ssl_enabled=extra_ssl_enabled
+        )
+        if not ok1:
+            return False, f"混合 SSO 客户端同步失败: {err1}"
+
+        # 2. 同步真·纯 Passkey 客户端 (global-sso-passkey -> passkey-only-browser 流，物理拔除密码)
+        ok2, err2, sec_passkey = _ensure_specific_sso_client(
+            client_id=GLOBAL_PASSKEY_SSO_CLIENT_ID,
+            flow_id=passkey_flow_id,
+            secret_cfg_key="global_passkey_sso_client_secret",
+            target_domains=passkey_domains,
+            extra_domain=extra_domain if extra_is_pure_pk else None,
+            extra_ssl_enabled=extra_ssl_enabled
+        )
+        if not ok2:
+            return False, f"纯 Passkey 客户端同步失败: {err2}"
+
+        # 2.5 若存在纯密码站点，同步真·纯密码客户端 (global-sso-password -> password-only-browser 流，后端物理禁用 WebAuthn)
+        sec_password = ""
+        need_password_pool = bool(password_domains)
+        if need_password_pool:
+            ok3, err3, sec_password = _ensure_specific_sso_client(
+                client_id=GLOBAL_PASSWORD_SSO_CLIENT_ID,
+                flow_id=password_flow_id,
+                secret_cfg_key="global_password_sso_client_secret",
+                target_domains=password_domains,
+                extra_domain=extra_domain if extra_is_pure_pw else None,
+                extra_ssl_enabled=extra_ssl_enabled
+            )
+            if not ok3:
+                return False, f"纯密码 SSO 客户端同步失败: {err3}"
+
+        # 3. 准备共享 Cookie Secret 与域名列表
+        try:
+            with _data_lock:
+                cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
+                cookie_secret = cfg.get("global_sso_cookie_secret")
+                if cookie_secret:
+                    cookie_secret = decrypt_val(cookie_secret, fallback_empty=True)
+                if not cookie_secret:
+                    cookie_secret = generate_secret(32)
+                    cfg["global_sso_cookie_secret"] = encrypt_val(cookie_secret)
+                    atomic_write_json(CONFIG_FILE, cfg)
+        except Exception as e:
+            log(f"读取或保存全局 SSO Cookie Secret 失败: {e}")
+            return False, "读取或保存全局 SSO 配置文件失败，请检查文件权限与格式"
+
+        cookie_domains_str, whitelist_domains_str = get_all_cookie_and_whitelist_domains(extra_domain=extra_domain)
+        safe_whitelist = ",".join(
+            d.strip() for d in whitelist_domains_str.split(',')
+            if d.strip() and d.strip() != '*'
+        )
+
+        # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180)
+        c_ok1, c_err1 = _ensure_single_sso_container(
+            container_name=GLOBAL_SSO_CONTAINER,
+            client_id=GLOBAL_SSO_CLIENT_ID,
+            client_secret=sec_hybrid,
+            port=GLOBAL_SSO_PORT,
+            cookie_secret=cookie_secret,
+            cookie_domains_str=cookie_domains_str,
+            safe_whitelist=safe_whitelist,
+            cookie_secure=cookie_secure
+        )
+        if not c_ok1:
+            return False, c_err1
+
+        # 5. 启动/维护 Passkey 专用代理容器 (127.0.0.1:4181)
+        c_ok2, c_err2 = _ensure_single_sso_container(
+            container_name=GLOBAL_PASSKEY_SSO_CONTAINER,
+            client_id=GLOBAL_PASSKEY_SSO_CLIENT_ID,
+            client_secret=sec_passkey,
+            port=GLOBAL_PASSKEY_SSO_PORT,
+            cookie_secret=cookie_secret,
+            cookie_domains_str=cookie_domains_str,
+            safe_whitelist=safe_whitelist,
+            cookie_secure=cookie_secure
+        )
+        if not c_ok2:
+            return False, c_err2
+
+        # 6. 按需启动/维护纯密码专用代理容器 (127.0.0.1:4182)
+        if need_password_pool:
+            c_ok3, c_err3 = _ensure_single_sso_container(
+                container_name=GLOBAL_PASSWORD_SSO_CONTAINER,
+                client_id=GLOBAL_PASSWORD_SSO_CLIENT_ID,
+                client_secret=sec_password,
+                port=GLOBAL_PASSWORD_SSO_PORT,
+                cookie_secret=cookie_secret,
+                cookie_domains_str=cookie_domains_str,
+                safe_whitelist=safe_whitelist,
+                cookie_secure=cookie_secure
+            )
+            if not c_ok3:
+                return False, c_err3
+            log("三路 SSO 代理服务已全部就绪 (4180 混合 + 4181 纯 Passkey + 4182 纯密码)")
         else:
-            hybrid_domains.append(d)
-
-    extra_is_pure_pk = (extra_allow_passkey is not False) and (extra_allow_password is False)
-    if extra_domain and extra_domain not in hybrid_domains and extra_domain not in passkey_domains:
-        if extra_is_pure_pk:
-            passkey_domains.append(extra_domain)
-        else:
-            hybrid_domains.append(extra_domain)
-
-    # 1. 同步混合 SSO 客户端 (global-sso -> global-sso-browser 流)
-    ok1, err1, sec_hybrid = _ensure_specific_sso_client(
-        client_id=GLOBAL_SSO_CLIENT_ID,
-        flow_id=hybrid_flow_id,
-        secret_cfg_key="global_sso_client_secret",
-        target_domains=hybrid_domains,
-        extra_domain=None if extra_is_pure_pk else extra_domain,
-        extra_ssl_enabled=extra_ssl_enabled
-    )
-    if not ok1:
-        return False, f"混合 SSO 客户端同步失败: {err1}"
-
-    # 2. 同步真·纯 Passkey 客户端 (global-sso-passkey -> passkey-only-browser 流，物理拔除密码)
-    ok2, err2, sec_passkey = _ensure_specific_sso_client(
-        client_id=GLOBAL_PASSKEY_SSO_CLIENT_ID,
-        flow_id=passkey_flow_id,
-        secret_cfg_key="global_passkey_sso_client_secret",
-        target_domains=passkey_domains,
-        extra_domain=extra_domain if extra_is_pure_pk else None,
-        extra_ssl_enabled=extra_ssl_enabled
-    )
-    if not ok2:
-        return False, f"纯 Passkey 客户端同步失败: {err2}"
-
-    # 3. 准备共享 Cookie Secret 与域名列表
-    with _data_lock:
-        cfg = {}
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, 'r') as f:
-                    cfg = json.load(f)
-            except Exception:
-                pass
-
-        cookie_secret = cfg.get("global_sso_cookie_secret")
-        if cookie_secret:
-            cookie_secret = decrypt_val(cookie_secret, fallback_empty=True)
-        if not cookie_secret:
-            cookie_secret = generate_secret(32)
-            cfg["global_sso_cookie_secret"] = encrypt_val(cookie_secret)
-            try:
-                atomic_write_json(CONFIG_FILE, cfg)
-            except Exception:
-                pass
-
-    cookie_domains_str, whitelist_domains_str = get_all_cookie_and_whitelist_domains(extra_domain=extra_domain)
-    safe_whitelist = ",".join(
-        d.strip() for d in whitelist_domains_str.split(',')
-        if d.strip() and d.strip() != '*'
-    )
-
-    # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180)
-    c_ok1, c_err1 = _ensure_single_sso_container(
-        container_name=GLOBAL_SSO_CONTAINER,
-        client_id=GLOBAL_SSO_CLIENT_ID,
-        client_secret=sec_hybrid,
-        port=GLOBAL_SSO_PORT,
-        cookie_secret=cookie_secret,
-        cookie_domains_str=cookie_domains_str,
-        safe_whitelist=safe_whitelist,
-        cookie_secure=cookie_secure
-    )
-    if not c_ok1:
-        return False, c_err1
-
-    # 5. 启动/维护 Passkey 专用代理容器 (127.0.0.1:4181)
-    c_ok2, c_err2 = _ensure_single_sso_container(
-        container_name=GLOBAL_PASSKEY_SSO_CONTAINER,
-        client_id=GLOBAL_PASSKEY_SSO_CLIENT_ID,
-        client_secret=sec_passkey,
-        port=GLOBAL_PASSKEY_SSO_PORT,
-        cookie_secret=cookie_secret,
-        cookie_domains_str=cookie_domains_str,
-        safe_whitelist=safe_whitelist,
-        cookie_secure=cookie_secure
-    )
-    if not c_ok2:
-        return False, c_err2
-
-    log("双 SSO 代理服务已全部就绪 (4180 混合模式 + 4181 Passkey 专用)")
-    return True, ""
+            log("双 SSO 代理服务已全部就绪 (4180 混合模式 + 4181 Passkey 专用)")
+        return True, ""
 
 
 def delete_keycloak_client(client_id):
-    if client_id in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id in ALL_GLOBAL_SSO_CLIENTS:
         return
     log("删除 Keycloak Client: {}".format(client_id))
+    # 优先通过 Keycloak Admin REST API 删除，避免触发 CLI 进程
+    try:
+        clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
+        if code == 200 and isinstance(clients_res, list):
+            if not clients_res:
+                return
+            cid = clients_res[0].get("id")
+            if cid:
+                _, d_code, _ = call_keycloak_api(f"clients/{cid}", "DELETE")
+                if d_code in (200, 204, 404):
+                    return
+    except Exception as e:
+        log(f"通过 REST API 删除 Keycloak Client 异常，降级使用 kcadm: {e}")
+
     admin_user, admin_pass, _ = get_keycloak_admin_credentials()
-    run_cmd_args([
-        "docker", "exec", KEYCLOAK_CONTAINER,
-        "/opt/keycloak/bin/kcadm.sh", "config", "credentials",
-        "--server", "http://localhost:8080",
-        "--realm", "master",
-        "--user", admin_user,
-        "--password", admin_pass
-    ])
+    _kcadm_login(admin_user, admin_pass)
     uuid_rc, uuid_out, _ = run_cmd_args([
         "docker", "exec", KEYCLOAK_CONTAINER,
         "/opt/keycloak/bin/kcadm.sh", "get", "clients",
@@ -1887,7 +2097,7 @@ def delete_keycloak_client(client_id):
         ])
 
 def stop_oauth2_container(container_name):
-    if not container_name or container_name in (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER):
+    if not container_name or container_name in ALL_GLOBAL_SSO_CONTAINERS:
         return
     log(f"停止并清理历史独立容器: {container_name}")
     run_cmd_args(["docker", "rm", "-f", container_name])
@@ -1924,27 +2134,28 @@ def get_proxy_conf_path(domain):
     return None
 
 def reload_openresty():
-    """统一安全重载 Nginx / OpenResty 容器"""
-    try:
-        or_rc, or_out, or_err = run_cmd_args(["docker", "ps", "-q", "-f", "name=openresty"])
-        openresty_id = or_out.strip().splitlines()[0].strip() if or_out.strip() else ""
-        if openresty_id:
-            t_rc, _, t_err = run_cmd_args(["docker", "exec", openresty_id, "nginx", "-t"])
-            if t_rc == 0:
-                r_rc, _, r_err = run_cmd_args(["docker", "exec", openresty_id, "nginx", "-s", "reload"])
-                if r_rc != 0:
-                    log(f"OpenResty 重载失败: {r_err.strip()}")
-                    return False
-                log("OpenResty / Nginx 站点配置已成功重载！")
-                return True
-            else:
-                log(f"OpenResty 配置测试失败: {t_err.strip()}")
-    except Exception as e:
-        log(f"重载 OpenResty 异常: {e}")
-    return False
+    """统一安全重载 Nginx / OpenResty 容器（持 _nginx_lock 互斥防并发测试重载互踩）"""
+    with _nginx_lock:
+        try:
+            or_rc, or_out, or_err = run_cmd_args(["docker", "ps", "-q", "-f", "name=openresty"])
+            openresty_id = or_out.strip().splitlines()[0].strip() if or_out.strip() else ""
+            if openresty_id:
+                t_rc, _, t_err = run_cmd_args(["docker", "exec", openresty_id, "nginx", "-t"])
+                if t_rc == 0:
+                    r_rc, _, r_err = run_cmd_args(["docker", "exec", openresty_id, "nginx", "-s", "reload"])
+                    if r_rc != 0:
+                        log(f"OpenResty 重载失败: {r_err.strip()}")
+                        return False
+                    log("OpenResty / Nginx 站点配置已成功重载！")
+                    return True
+                else:
+                    log(f"OpenResty 配置测试失败: {t_err.strip()}")
+        except Exception as e:
+            log(f"重载 OpenResty 异常: {e}")
+        return False
 
-def _get_keycloak_admin_role_usernames():
-    """获取 Keycloak 中拥有 admin Realm 角色的用户名集合（统一小写）"""
+def _fetch_keycloak_admin_role_usernames():
+    """获取 Keycloak 中拥有 admin Realm 角色的用户名集合及查询成功标志"""
     admin_role_users = set()
     try:
         r_users, r_code, _ = _fetch_all_keycloak_items("roles/admin/users")
@@ -1953,9 +2164,17 @@ def _get_keycloak_admin_role_usernames():
                 uname = (u.get("username") or "").strip().lower()
                 if uname:
                     admin_role_users.add(uname)
+            return True, admin_role_users
+        if r_code == 404:
+            return True, admin_role_users
+        return False, admin_role_users
     except Exception:
-        pass
-    return admin_role_users
+        return False, admin_role_users
+
+def _get_keycloak_admin_role_usernames():
+    """获取 Keycloak 中拥有 admin Realm 角色的用户名集合（统一小写）"""
+    _, users_set = _fetch_keycloak_admin_role_usernames()
+    return users_set
 
 def get_allowed_users_for_domain(domain, users_data=None, admin_role_users=None):
     """
@@ -1963,25 +2182,34 @@ def get_allowed_users_for_domain(domain, users_data=None, admin_role_users=None)
     返回: (is_all_allowed: bool, allowed_usernames: list)
     - 若没有任何用户受到站点限制（所有用户均为 *），返回 (True, ["*"])
     - 若有用户被配置为仅允许访问某些特定站点，则返回 (False, [该站点允许的用户名列表...])
+    - 若 Keycloak API 查询失败，设置 _PERM_QUERY_STATE.last_failed = True 并返回 (False, [])
     """
+    _PERM_QUERY_STATE.last_failed = False
     try:
         domain_lower = (domain or "").strip().lower()
         admin_user, _, _ = get_keycloak_admin_credentials()
         admin_user_lower = (admin_user or "").strip().lower()
+        console_admin_lower = (ADMIN_USERNAME or "").strip().lower()
         if users_data is None:
             users_data, code, _ = _fetch_all_keycloak_items("users", params={"briefRepresentation": "false"})
             if code != 200 or not isinstance(users_data, list):
-                # fail-close：Keycloak API 异常时拒绝所有受限判断，避免站点访问限制静默失效
+                _PERM_QUERY_STATE.last_failed = True
                 log(f"获取用户列表失败 (code={code})，域名 {domain_lower} 权限计算 fail-close")
                 return False, []
 
         if admin_role_users is None:
-            admin_role_users = _get_keycloak_admin_role_usernames()
+            role_ok, admin_role_users = _fetch_keycloak_admin_role_usernames()
+            if not role_ok:
+                _PERM_QUERY_STATE.last_failed = True
+                log(f"获取管理员角色成员失败，域名 {domain_lower} 权限计算 fail-close")
+                return False, []
 
         has_restricted_user = False
         allowed_users = set()
         if admin_user_lower:
             allowed_users.add(admin_user_lower)
+        if console_admin_lower:
+            allowed_users.add(console_admin_lower)
         allowed_users.update(admin_role_users)
 
         for u in users_data:
@@ -1992,8 +2220,7 @@ def get_allowed_users_for_domain(domain, users_data=None, admin_role_users=None)
             if not username:
                 continue
 
-            if username == admin_user_lower or username in admin_role_users:
-                allowed_users.add(username)
+            if username in allowed_users:
                 continue
 
             attrs = u.get("attributes") or {}
@@ -2005,18 +2232,19 @@ def get_allowed_users_for_domain(domain, users_data=None, admin_role_users=None)
             raw_sites = attrs.get("allowed_sites")
             user_sites = []
             if isinstance(raw_sites, str):
-                user_sites = [s.strip().lower() for s in raw_sites.split(",") if s.strip()]
+                user_sites = [s.strip().lower() for s in raw_sites.split(",") if s.strip() and s.strip() != "__none__"]
             elif isinstance(raw_sites, list):
                 for item in raw_sites:
                     if isinstance(item, str):
                         for s in item.split(","):
-                            if s.strip():
-                                user_sites.append(s.strip().lower())
+                            st = s.strip().lower()
+                            if st and st != "__none__":
+                                user_sites.append(st)
 
             if "*" in user_sites:
                 allowed_users.add(username)
             elif not user_sites:
-                # 显式设置了 allowed_sites 但值为空：严格拒绝所有站点，绝不回退为 *
+                # 显式设置了 allowed_sites 但值为空或 __none__：严格拒绝所有站点，绝不回退为 *
                 has_restricted_user = True
             else:
                 has_restricted_user = True
@@ -2028,6 +2256,7 @@ def get_allowed_users_for_domain(domain, users_data=None, admin_role_users=None)
 
         return False, sorted(allowed_users)
     except Exception as e:
+        _PERM_QUERY_STATE.last_failed = True
         log(f"计算域名 {domain} 授权用户异常: {e}，fail-close")
         return False, []
 
@@ -2042,18 +2271,23 @@ def sync_all_sites_permissions(users_data=None):
                 log(f"Keycloak 用户列表不可用 (code={code})，已跳过站点权限覆写以防止误拦截 403")
                 return False
 
-        admin_role_users = _get_keycloak_admin_role_usernames()
+        role_ok, admin_role_users = _fetch_keycloak_admin_role_usernames()
+        if not role_ok:
+            log("Keycloak 管理员角色列表暂不可用，已跳过站点权限覆写以防止误拦截管理员 403")
+            return False
+
         failed_domains = []
-        for domain, auth in data.items():
-            if isinstance(auth, dict) and auth.get('proxy_enabled', True):
-                oauth_port = auth.get('oauth_port', GLOBAL_SSO_PORT)
-                target_host = auth.get('target_host', '127.0.0.1')
-                target_port = auth.get('target_port', 80)
-                auth_enabled = auth.get('auth_enabled', True)
-                proxy_enabled = auth.get('proxy_enabled', True)
-                if not update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=False, users_data=users_data, admin_role_users=admin_role_users):
-                    failed_domains.append(domain)
-        reload_ok = reload_openresty()
+        with _nginx_lock:
+            for domain, auth in data.items():
+                if isinstance(auth, dict) and auth.get('proxy_enabled', True):
+                    oauth_port = auth.get('oauth_port', GLOBAL_SSO_PORT)
+                    target_host = auth.get('target_host', '127.0.0.1')
+                    target_port = auth.get('target_port', 80)
+                    auth_enabled = auth.get('auth_enabled', True)
+                    proxy_enabled = auth.get('proxy_enabled', True)
+                    if not update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=False, users_data=users_data, admin_role_users=admin_role_users):
+                        failed_domains.append(domain)
+            reload_ok = reload_openresty()
         if failed_domains or not reload_ok:
             log(f"站点权限同步未完成，失败站点: {failed_domains or '无'}，重载结果: {reload_ok}")
             return False
@@ -2062,6 +2296,14 @@ def sync_all_sites_permissions(users_data=None):
     except Exception as e:
         log(f"同步所有站点权限异常: {e}")
         return False
+
+def _lua_escape_username_entry(u):
+    """安全无损转义 Lua 表键名（保留 + 等合法用户名字符，仅转义反斜杠与双引号并拒绝控制字符）"""
+    s = str(u or "").strip().lower()
+    if not s or any(ord(ch) < 32 for ch in s):
+        return ""
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'["{escaped}"] = true'
 
 def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=True, users_data=None, admin_role_users=None):
     proxy_conf = get_proxy_conf_path(domain)
@@ -2078,11 +2320,15 @@ def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabl
     allow_passkey = site_info.get('allow_passkey', True) is not False
     allow_password = site_info.get('allow_password', True) is not False
 
-    if allow_passkey and not allow_password:
-        sso_port = GLOBAL_PASSKEY_SSO_PORT  # 4181 Passkey 专用代理端口
-        client_for_logout = GLOBAL_PASSKEY_SSO_CLIENT_ID
+    prof_port, prof_client, _ = get_domain_sso_profile({
+        'allow_passkey': allow_passkey,
+        'allow_password': allow_password
+    })
+    if prof_port in (GLOBAL_PASSKEY_SSO_PORT, GLOBAL_PASSWORD_SSO_PORT):
+        sso_port = prof_port
+        client_for_logout = prof_client
     else:
-        sso_port = oauth_port or GLOBAL_SSO_PORT  # 4180 混合/密码代理池
+        sso_port = oauth_port or GLOBAL_SSO_PORT  # 4180 混合代理池
         client_for_logout = GLOBAL_SSO_CLIENT_ID
         
     if not proxy_enabled:
@@ -2111,7 +2357,11 @@ location ^~ / {
 }
 """
     else:
+        _PERM_QUERY_STATE.last_failed = False
         is_all_allowed, allowed_users = get_allowed_users_for_domain(domain, users_data=users_data, admin_role_users=admin_role_users)
+        if getattr(_PERM_QUERY_STATE, "last_failed", False):
+            log(f"Keycloak 权限查询失败，已拒绝把空权限表写入站点 {domain} 的反代配置（防止全员误触发 403）")
+            return None
         admin_user, admin_pass, kc_public_url = get_keycloak_admin_credentials()
 
         # 拼入 Lua 字符串的 URL 与 client_id 做字符白名单，防止引号/换行写坏 Nginx 配置
@@ -2120,13 +2370,12 @@ location ^~ / {
 
         access_check_lua = ""
         if not is_all_allowed:
-            # 漏洞 S9 修复：对拼入 Lua 的用户名进行严格字符过滤与转义，杜绝引号/换行语法逃逸
-            # 注意：allowed_users 为空（Keycloak 异常 fail-close）时同样生成空 allowlist = 全员拒绝
+            # 无损转义 Lua 键名，支持含 + / . / @ 的合法账号，杜绝引号/换行语法逃逸
             clean_lua_entries = []
             for u in allowed_users:
-                clean_u = re.sub(r'[^a-zA-Z0-9_\-@.]', '', str(u).strip().lower())
-                if clean_u:
-                    clean_lua_entries.append(f'["{clean_u}"] = true')
+                entry = _lua_escape_username_entry(u)
+                if entry:
+                    clean_lua_entries.append(entry)
             lua_entries = ", ".join(clean_lua_entries)
             access_check_lua = f"""
     # 细粒度用户站点访问权限校验 (Access Control)
@@ -2141,6 +2390,12 @@ location ^~ / {
             u = ngx.var.upstream_http_x_auth_request_preferred_username or ""
         end
         if u == "" then
+            u = ngx.var.email or ""
+        end
+        if u == "" then
+            u = ngx.var.upstream_http_x_auth_request_email or ""
+        end
+        if u == "" then
             u = ngx.var.user or ""
         end
         if u == "" then
@@ -2152,7 +2407,8 @@ location ^~ / {
             ngx.status = 403
             ngx.header.content_type = "text/html; charset=utf-8"
             local host = ngx.var.host or ""
-            local post_redir = (ngx.var.scheme or "https") .. "://" .. host .. "/"
+            local proto = ngx.var.real_proto or ngx.var.scheme or "https"
+            local post_redir = proto .. "://" .. host .. "/"
             local kc_logout_target = "{safe_kc_url}/realms/master/protocol/openid-connect/logout?client_id={safe_client_logout}&post_logout_redirect_uri=" .. ngx.escape_uri(post_redir)
             local sign_out_url = "/oauth2/sign_out?rd=" .. ngx.escape_uri(kc_logout_target)
             ngx.say([[<!DOCTYPE html>
@@ -2164,23 +2420,42 @@ location ^~ / {
     }}
 """
 
-        all_data_for_site = load_data()
-        site_info = all_data_for_site.get(domain, {}) if isinstance(all_data_for_site, dict) else {}
-        allow_passkey = site_info.get('allow_passkey', True)
-        allow_password = site_info.get('allow_password', True)
+        proto_detect_lua = """    set_by_lua_block $real_proto {
+        local xfp = ngx.var.http_x_forwarded_proto or ""
+        local first = xfp:match("^%s*([^,%s]+)")
+        if first and string.lower(first) == "https" then
+            return "https"
+        end
+        return ngx.var.scheme or "http"
+    }"""
 
-        # 完整全局 SSO 认证反代（漏洞#3/#7/#8 全部修复 + 用户站点访问权限校验）
+        # 完整全局 SSO 认证反代（兼容 Cloudflare/多级反代真实协议识别 + auth_request 多片刷新 Cookie 完整回传 + 子资源防 CSRF 挤占 + 用户站点访问权限校验）
         new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
 location ^~ /oauth2/ {
+""" + proto_detect_lua + """
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Scheme $scheme;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Scheme $real_proto;
+    proxy_set_header X-Forwarded-Proto $real_proto;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Uri $request_uri;
     proxy_set_header X-Auth-Request-Redirect $request_uri;
+    header_filter_by_lua_block {
+        if ngx.var.real_proto == "https" then
+            local sc = ngx.header["Set-Cookie"]
+            if sc then
+                local list = type(sc) == "table" and sc or { sc }
+                for i, c in ipairs(list) do
+                    if type(c) == "string" and not c:lower():find(";%s*secure") then
+                        list[i] = c .. "; Secure"
+                    end
+                end
+                ngx.header["Set-Cookie"] = list
+            end
+        end
+    }
     
     # 增加缓冲区大小，解决 oauth2 callback header 太大问题
     proxy_buffer_size 128k;
@@ -2188,31 +2463,71 @@ location ^~ /oauth2/ {
     proxy_busy_buffers_size 256k;
 }
 
-
-
 location = /oauth2/auth {
     internal;
+""" + proto_detect_lua + """
     error_page 500 502 503 504 = @auth_error;
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """/oauth2/auth;
     proxy_pass_request_body off;
     proxy_set_header Content-Length "";
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Host $host;
-    proxy_set_header X-Scheme $scheme;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Scheme $real_proto;
+    proxy_set_header X-Forwarded-Proto $real_proto;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Uri $request_uri;
     proxy_set_header X-Auth-Request-Redirect $request_uri;
+    header_filter_by_lua_block {
+        local sc = ngx.header["Set-Cookie"]
+        if sc then
+            local list = type(sc) == "table" and sc or { sc }
+            local encoded = {}
+            for _, c in ipairs(list) do
+                if type(c) == "string" and c ~= "" then
+                    encoded[#encoded + 1] = ngx.encode_base64(c, true)
+                end
+            end
+            if #encoded > 0 then
+                ngx.header["X-Auth-Set-Cookies"] = table.concat(encoded, ",")
+            end
+        end
+    }
 
-    # 子请求返回 Authorization / X-Auth-Request-Access-Token 时同样需要大缓冲区
+    # 子请求返回身份头与刷新 Cookie 时同样需要大缓冲区
     proxy_buffer_size 128k;
     proxy_buffers 4 256k;
     proxy_busy_buffers_size 256k;
 }
 
-# 漏洞#8 修复: 使用 $uri 替代 $request_uri，防止 HTTP Response Splitting
+# 漏洞#8 修复 + #03 并发子资源防 CSRF Cookie 挤占：非页面导航子请求返回 401，页面导航安全 302 跳转并保留真实外部 HTTPS 协议
 location @login {
-    return 302 $scheme://$host/oauth2/sign_in?rd=$uri$is_args$args;
+""" + proto_detect_lua + """
+    content_by_lua_block {
+        local uri = ngx.var.uri or "/"
+        local lower_uri = string.lower(uri)
+        local fetch_dest = string.lower(ngx.var.http_sec_fetch_dest or "")
+        local xhr = string.lower(ngx.var.http_x_requested_with or "")
+        local is_subresource = (
+            lower_uri == "/favicon.ico" or
+            lower_uri == "/robots.txt" or
+            lower_uri:match("^/apple%-touch%-icon") ~= nil or
+            fetch_dest == "image" or
+            fetch_dest == "style" or
+            fetch_dest == "script" or
+            fetch_dest == "font" or
+            xhr == "xmlhttprequest"
+        )
+        if is_subresource then
+            ngx.status = 401
+            ngx.header.cache_control = "no-store"
+            return ngx.exit(401)
+        end
+        local proto = ngx.var.real_proto or ngx.var.scheme or "https"
+        local host = ngx.var.host or ""
+        local args = ngx.var.args
+        local rd = uri .. (args and args ~= "" and ("?" .. args) or "")
+        return ngx.redirect(proto .. "://" .. host .. "/oauth2/sign_in?rd=" .. ngx.escape_uri(rd), 302)
+    }
 }
 
 # 漏洞#7 修复: auth_request 子请求 5xx 或后端连接失败时返回规范的 HTML 错误卡片（彻底杜绝 Safari 误触发文件下载）
@@ -2235,6 +2550,7 @@ location @auth_error {
 
 # 主内容 - 需要 SSO 认证 (支持全站 Passkey 免密)
 location ^~ / {
+""" + proto_detect_lua + """
     auth_request /oauth2/auth;
     error_page 401 = @login;
     add_header Cache-Control "no-cache, no-store, must-revalidate";
@@ -2259,12 +2575,45 @@ location ^~ / {
     auth_request_set $user $upstream_http_x_auth_request_user;
     auth_request_set $email $upstream_http_x_auth_request_email;
     auth_request_set $preferred_username $upstream_http_x_auth_request_preferred_username;
+    auth_request_set $auth_cookie $upstream_http_set_cookie;
+    auth_request_set $auth_cookies_b64 $upstream_http_x_auth_set_cookies;
+    header_filter_by_lua_block {
+        local cookies_to_add = {}
+        local b64_all = ngx.var.auth_cookies_b64 or ""
+        if b64_all ~= "" then
+            for part in b64_all:gmatch("[^,]+") do
+                local decoded = ngx.decode_base64(part)
+                if decoded and decoded ~= "" then
+                    cookies_to_add[#cookies_to_add + 1] = decoded
+                end
+            end
+        elseif (ngx.var.auth_cookie or "") ~= "" then
+            cookies_to_add[1] = ngx.var.auth_cookie
+        end
+        if #cookies_to_add > 0 then
+            local existing = ngx.header["Set-Cookie"]
+            local merged = {}
+            if type(existing) == "table" then
+                for _, v in ipairs(existing) do merged[#merged + 1] = v end
+            elseif type(existing) == "string" and existing ~= "" then
+                merged[1] = existing
+            end
+            local is_https = (ngx.var.real_proto == "https")
+            for _, c in ipairs(cookies_to_add) do
+                if is_https and not c:lower():find(";%s*secure") then
+                    c = c .. "; Secure"
+                end
+                merged[#merged + 1] = c
+            end
+            ngx.header["Set-Cookie"] = merged
+        end
+    }
 """ + access_check_lua + """
     proxy_pass http://""" + target_upstream + """;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Proto $real_proto;
     
     proxy_set_header X-User $user;
     proxy_set_header X-Email $email;
@@ -2284,35 +2633,43 @@ location ^~ / {
 }
 """
 
-    old_content = None
-    try:
-        if os.path.exists(proxy_conf):
-            with open(proxy_conf, 'r', encoding='utf-8') as f:
-                old_content = f.read()
-        directory = os.path.dirname(proxy_conf)
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=directory,
-                                         prefix='.auth-proxy-', delete=False) as f:
-            temp_conf = f.name
-            f.write(new_content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(temp_conf, 0o644)
-        os.replace(temp_conf, proxy_conf)
-        if reload_nginx and not reload_openresty():
-            if old_content is None:
-                os.remove(proxy_conf)
-            else:
-                with open(proxy_conf, 'w', encoding='utf-8') as f:
-                    f.write(old_content)
-            reload_openresty()
+    with _nginx_lock:
+        old_content = None
+        temp_conf = None
+        try:
+            if os.path.exists(proxy_conf):
+                with open(proxy_conf, 'r', encoding='utf-8') as f:
+                    old_content = f.read()
+            directory = os.path.dirname(proxy_conf)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=directory,
+                                             prefix='.auth-proxy-', delete=False) as f:
+                temp_conf = f.name
+                f.write(new_content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temp_conf, 0o644)
+            os.replace(temp_conf, proxy_conf)
+            temp_conf = None
+            if reload_nginx and not reload_openresty():
+                if old_content is None:
+                    if os.path.exists(proxy_conf):
+                        os.remove(proxy_conf)
+                else:
+                    atomic_write_json_or_text_raw = old_content
+                    with open(proxy_conf, 'w', encoding='utf-8') as f:
+                        f.write(atomic_write_json_or_text_raw)
+                reload_openresty()
+                return None
+            return new_content
+        except Exception as e:
+            log(f"写入 OpenResty 反代配置失败: {e}")
             return None
-        return new_content
-    except Exception as e:
-        log(f"写入 OpenResty 反代配置失败: {e}")
-        return None
-    finally:
-        if 'temp_conf' in locals() and os.path.exists(temp_conf):
-            os.unlink(temp_conf)
+        finally:
+            if temp_conf and os.path.exists(temp_conf):
+                try:
+                    os.unlink(temp_conf)
+                except OSError:
+                    pass
 
 def ensure_openresty_site_conf(domain):
     if not domain:
@@ -2757,6 +3114,7 @@ def _ssl_background_worker(task_id, domain, acme_id, dns_id):
                     fresh_data = load_data()
                     if domain in fresh_data:
                         fresh_data[domain]['ssl_enabled'] = True
+                        fresh_data[domain]['ssl_id'] = ssl_id
                         save_data(fresh_data)
 
                 # 站点升级为 HTTPS 后，同步更新 Keycloak redirectUris 与代理 Cookie Secure 状态
@@ -2812,13 +3170,7 @@ def _save_settings_from_dict(form_dict):
     """统一保存系统设置配置的底层函数，消除 /settings 与 /api/settings 重复逻辑（修复A1）"""
     kc_changed = False
     with _data_lock:
-        cfg = {}
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            except Exception:
-                pass
+        cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
 
         old_kc_url = cfg.get("keycloak_url", "")
         old_kc_admin = cfg.get("keycloak_admin", "")
@@ -2867,6 +3219,11 @@ def _save_settings_from_dict(form_dict):
         atomic_write_json(CONFIG_FILE, cfg)
 
         load_config()
+        try:
+            if session.get('logged_in'):
+                session['user'] = ADMIN_USERNAME
+        except RuntimeError:
+            pass
         if kc_changed:
             with _KC_CREDS_LOCK:
                 _KC_CREDS_CACHE["data"] = None
@@ -2913,10 +3270,11 @@ def api_settings():
         req_dict = request.form or request.get_json(silent=True) or {}
         ok, err = _save_settings_from_dict(req_dict)
         if ok:
-            return json.dumps({"success": True})
-        return json.dumps({"success": False, "error": err})
+            return jsonify({"success": True})
+        return jsonify({"success": False, "error": err})
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        log(f"保存系统设置异常: {e}")
+        return jsonify({"success": False, "error": "保存系统设置失败，请查看服务端日志"}), 500
 
 def migrate_to_single_sso():
     """将所有存量站点平滑迁移收敛至单个全局 SSO 代理服务 (127.0.0.1:4180) 并清理旧容器"""
@@ -2946,11 +3304,8 @@ def migrate_to_single_sso():
             auth_enabled = auth.get("auth_enabled", True)
             proxy_enabled = auth.get("proxy_enabled", True)
 
-            # 纯 Passkey 站点归入 4181 独立池，混合/密码站点归入 4180 池，避免一律改写 4180 造成数据与实际不一致
-            is_pure_pk = auth.get("allow_passkey", True) and not auth.get("allow_password", True)
-            site_port = GLOBAL_PASSKEY_SSO_PORT if is_pure_pk else GLOBAL_SSO_PORT
-            site_client = GLOBAL_PASSKEY_SSO_CLIENT_ID if is_pure_pk else GLOBAL_SSO_CLIENT_ID
-            site_container = GLOBAL_PASSKEY_SSO_CONTAINER if is_pure_pk else GLOBAL_SSO_CONTAINER
+            # 按认证策略精准归入三路独立池（4180混合 / 4181纯Passkey / 4182纯密码）
+            site_port, site_client, site_container = get_domain_sso_profile(auth)
 
             auth["oauth_port"] = site_port
             auth["container_name"] = site_container
@@ -2994,13 +3349,13 @@ def migrate_to_single_sso():
     save_data(data)
 
     for old_container in legacy_containers:
-        if old_container not in (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER):
+        if old_container not in ALL_GLOBAL_SSO_CONTAINERS:
             stop_oauth2_container(old_container)
     rc_ps, out_ps, _ = run_cmd_args(["docker", "ps", "-a", "--filter", "name=oauth2-", "--format", "{{.Names}}"])
     if rc_ps == 0 and out_ps:
         for cname in out_ps.splitlines():
             cname = cname.strip()
-            if cname and cname not in (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER):
+            if cname and cname not in ALL_GLOBAL_SSO_CONTAINERS:
                 stop_oauth2_container(cname)
     return True, results
 
@@ -3008,15 +3363,16 @@ def migrate_to_single_sso():
 def api_security_redeploy_all():
     try:
         ok, results = migrate_to_single_sso()
-        return json.dumps({"success": ok, "results": results})
+        return jsonify({"success": ok, "results": results})
     except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
+        log(f"批量重新部署全局 SSO 异常: {e}")
+        return jsonify({"success": False, "error": "重新部署失败，请查看服务端日志"}), 500
 
 @app.route('/api/cloudflare/zones')
 def api_cloudflare_zones():
     zones = get_cloudflare_zones()
     server_ip = get_server_public_ip()
-    return json.dumps({
+    return jsonify({
         "configured": bool(CLOUDFLARE_API_TOKEN),
         "zones": zones,
         "server_ip": server_ip,
@@ -3062,7 +3418,8 @@ def api_logs():
         client_last_id = 0
 
     def gen(start_id):
-        cur_id = start_id
+        with logs_lock:
+            cur_id = log_seq if start_id < 0 else start_id
         deadline = time.time() + 120
         try:
             while time.time() < deadline:
@@ -3095,14 +3452,16 @@ def api_logs_poll():
     except (ValueError, TypeError):
         client_last_id = 0
     new_entries = []
-    max_id = client_last_id
     with logs_lock:
+        if client_last_id < 0:
+            return jsonify({"logs": [], "last_id": log_seq})
+        max_id = client_last_id
         for item in log_history:
             if item['id'] > client_last_id:
                 new_entries.append(item)
                 if item['id'] > max_id:
                     max_id = item['id']
-    return json.dumps({"logs": new_entries, "last_id": max_id})
+    return jsonify({"logs": new_entries, "last_id": max_id})
 
 @app.route('/api/acme_accounts')
 def api_acme_accounts():
@@ -3115,7 +3474,7 @@ def api_acme_accounts():
             email = item.get("email") or item.get("acmeAccount", {}).get("email") or f"ACME #{item.get('id')}"
             acc_type = f" ({item.get('type')})" if item.get('type') else ""
             accounts.append({"id": item["id"], "email": f"{email}{acc_type}"})
-    return json.dumps(accounts)
+    return jsonify(accounts)
 
 @app.route('/api/dns_accounts')
 def api_dns_accounts():
@@ -3124,11 +3483,10 @@ def api_dns_accounts():
     if res and res.get("code") == 200 and res.get("data") and res["data"].get("items"):
         for item in res["data"]["items"]:
             accounts.append({"id": item["id"], "name": item["name"]})
-    return json.dumps(accounts)
+    return jsonify(accounts)
 
 @app.route('/api/create', methods=['POST'])
 def api_create():
-    clear_logs()
     domain = request.form.get('domain', '').strip().lower()
     port = request.form.get('port', '').strip()
     target_type = request.form.get('target_type', 'local').strip()
@@ -3136,29 +3494,29 @@ def api_create():
     
     if target_type == 'custom':
         if not target_host:
-            return json.dumps({"success": False, "error": "自定义模式下目标主机/IP必填"})
+            return jsonify({"success": False, "error": "自定义模式下目标主机/IP必填"})
         # 清理用户误输入的 http:// 或 https://
         target_host = re.sub(r'^https?://', '', target_host).rstrip('/')
     else:
         target_host = '127.0.0.1'
     
     if not domain or not port:
-        return json.dumps({"success": False, "error": "域名和端口必填"})
+        return jsonify({"success": False, "error": "域名和端口必填"})
     # 漏洞 S7/S8 修复：严格校验 domain 与 target_host 格式
     if not is_valid_domain(domain):
-        return json.dumps({"success": False, "error": "域名格式非法，仅允许合法的 DNS 域名（小写字母、数字、连字符和点）"})
+        return jsonify({"success": False, "error": "域名格式非法，仅允许合法的 DNS 域名（小写字母、数字、连字符和点）"})
     if not is_valid_target_host(target_host):
-        return json.dumps({"success": False, "error": "目标主机格式非法，仅允许合法的 IP 地址或主机名，禁止包含分号、换行或特殊字符"})
+        return jsonify({"success": False, "error": "目标主机格式非法，仅允许合法的 IP 地址或主机名，禁止包含分号、换行或特殊字符"})
     try:
         port = int(port)
         if not (1 <= port <= 65535):
             raise ValueError("端口范围非法")
     except Exception:
-        return json.dumps({"success": False, "error": "端口必须是 1-65535 的数字"})
+        return jsonify({"success": False, "error": "端口必须是 1-65535 的数字"})
     
     data = load_data()
     if domain in data:
-        return json.dumps({"success": False, "error": "该域名已配置"})
+        return jsonify({"success": False, "error": "该域名已配置"})
 
     allow_passkey = request.form.get('allow_passkey', 'true').lower() in ['true', '1', 'on']
     allow_password = request.form.get('allow_password', 'true').lower() in ['true', '1', 'on']
@@ -3170,7 +3528,7 @@ def api_create():
     cf_add_dns = request.form.get('cf_add_dns', 'false').lower() in ['true', '1', 'on']
     if cf_add_dns:
         if not CLOUDFLARE_API_TOKEN:
-            return json.dumps({"success": False, "error": "未在设置中配置 Cloudflare API Token，无法自动添加 DNS"})
+            return jsonify({"success": False, "error": "未在设置中配置 Cloudflare API Token，无法自动添加 DNS"})
         cf_proxied_form = request.form.get('cf_proxied')
         cf_proxied_val = cf_proxied_form.lower() in ['true', '1', 'on'] if cf_proxied_form is not None else None
         cf_server_ip = request.form.get('cf_server_ip', '').strip()
@@ -3180,7 +3538,7 @@ def api_create():
         dns_ok, dns_err = add_or_update_cloudflare_dns(domain, server_ip=cf_server_ip, proxied=cf_proxied_val)
         if not dns_ok:
             log(f"❌ Cloudflare DNS 配置失败: {dns_err}")
-            return json.dumps({"success": False, "error": f"Cloudflare DNS 解析失败: {dns_err}"})
+            return jsonify({"success": False, "error": f"Cloudflare DNS 解析失败: {dns_err}"})
         log("✅ Cloudflare DNS 记录已就绪！")
         log("----------------------------------------")
     
@@ -3198,10 +3556,10 @@ def api_create():
     if not ok:
         return jsonify({"success": False, "error": f"全局 SSO 认证服务就绪失败: {err}"}), 500
 
-    is_pure_pk = allow_passkey and not allow_password
-    oauth_port = GLOBAL_PASSKEY_SSO_PORT if is_pure_pk else GLOBAL_SSO_PORT
-    client_id = GLOBAL_PASSKEY_SSO_CLIENT_ID if is_pure_pk else GLOBAL_SSO_CLIENT_ID
-    container_name = GLOBAL_PASSKEY_SSO_CONTAINER if is_pure_pk else GLOBAL_SSO_CONTAINER
+    oauth_port, client_id, container_name = get_domain_sso_profile({
+        'allow_passkey': allow_passkey,
+        'allow_password': allow_password
+    })
 
     # 1Panel SSL 状态查询是网络 IO，放在锁外执行
     with _data_lock:
@@ -3256,21 +3614,21 @@ def api_create():
     else:
         log("🎉 认证配置完成! (已接入全局 SSO 与 Passkey 免密支持)")
         
-    return json.dumps({"success": True, "ssl_applied": apply_ssl})
+    return jsonify({"success": True, "ssl_applied": apply_ssl})
 
 @app.route('/api/apply_ssl', methods=['POST'])
 def api_apply_ssl():
     domain = request.form.get('domain', '').strip().lower()
     if not is_valid_domain(domain):
-        return json.dumps({"success": False, "error": "域名格式非法"})
+        return jsonify({"success": False, "error": "域名格式非法"})
     acme_id = request.form.get('acme_id')
     dns_id = request.form.get('dns_id')
 
     ssl_ok, task_id_or_err = do_apply_ssl(domain, acme_id, dns_id)
     if ssl_ok:
-        return json.dumps({"success": True, "task_id": task_id_or_err, "message": "SSL 申请任务已在后台启动"})
+        return jsonify({"success": True, "task_id": task_id_or_err, "message": "SSL 申请任务已在后台启动"})
     else:
-        return json.dumps({"success": False, "error": task_id_or_err})
+        return jsonify({"success": False, "error": task_id_or_err})
 
 @app.route('/api/ssl/certificates')
 def api_ssl_certificates():
@@ -3376,7 +3734,8 @@ def api_ssl_item_logs(ssl_id):
             return jsonify({"success": True, "logs": content.split('\n')})
         return jsonify({"success": True, "logs": ["(暂无日志文件或日志已被 1Panel 轮转归档)"]})
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)})
+        log(f"读取 SSL 日志异常: {e}")
+        return jsonify({"success": False, "error": "读取 SSL 日志失败，请查看服务端日志"}), 500
 
 def get_1panel_db_path():
     candidates = [
@@ -3394,8 +3753,9 @@ def get_1panel_db_conn():
     if not os.path.exists(db_path):
         return None
     try:
-        conn = sqlite3.connect(db_path, timeout=10)
+        conn = sqlite3.connect(db_path, timeout=15)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 15000")
         return conn
     except Exception as e:
         log(f"连接 1Panel agent.db 数据库失败: {e}")
@@ -3524,7 +3884,7 @@ def api_ssl_export(ssl_id):
         )
     except Exception as e:
         log(f"导出证书异常: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "导出证书失败，请查看服务端日志"}), 500
     finally:
         conn.close()
 
@@ -3650,9 +4010,89 @@ def api_ssl_export_all():
         )
     except Exception as e:
         log(f"批量导出证书异常: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "批量导出证书失败，请查看服务端日志"}), 500
     finally:
         conn.close()
+
+def _domain_matches_cert_patterns(domain, cert_domains):
+    """判定目标域名是否匹配导入证书的域名或通配符模式（如 *.example.com）"""
+    d = (domain or "").strip().lower()
+    if not d:
+        return False
+    for raw_pat in cert_domains:
+        pat = (raw_pat or "").strip().lower()
+        if not pat:
+            continue
+        if pat == d:
+            return True
+        if pat.startswith("*.") and len(pat) > 2:
+            suffix = pat[1:]  # ".example.com"
+            if d.endswith(suffix) and "." not in d[:-len(suffix)]:
+                return True
+    return False
+
+def _sync_imported_certs_to_openresty(imported_certs):
+    """将导入成功的 SSL 证书同步落盘至对应已绑定 OpenResty 站点的 ssl/ 目录并重载 OpenResty"""
+    if not imported_certs:
+        return []
+    updated_domains = []
+    data = load_data()
+    if not isinstance(data, dict) or not data:
+        return []
+
+    def _atomic_write_text(path, content, mode):
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, prefix=".ssl-", delete=False) as tf:
+                tmp_path = tf.name
+                tf.write(content)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    with _nginx_lock:
+        for domain, auth in data.items():
+            if not isinstance(auth, dict) or not auth.get("ssl_enabled"):
+                continue
+            matched_cert = None
+            site_ssl_id = auth.get("ssl_id")
+            for cert in imported_certs:
+                if site_ssl_id and cert.get("ssl_id") == site_ssl_id:
+                    matched_cert = cert
+                    break
+            if not matched_cert:
+                for cert in imported_certs:
+                    if _domain_matches_cert_patterns(domain, cert.get("patterns", [])):
+                        matched_cert = cert
+                        break
+            if not matched_cert:
+                continue
+            proxy_conf = get_proxy_conf_path(domain)
+            if not proxy_conf:
+                continue
+            site_dir = os.path.dirname(os.path.dirname(proxy_conf))
+            ssl_dir = os.path.join(site_dir, "ssl")
+            try:
+                _atomic_write_text(os.path.join(ssl_dir, "fullchain.pem"), matched_cert["pem"], 0o644)
+                _atomic_write_text(os.path.join(ssl_dir, "privkey.pem"), matched_cert["private_key"], 0o600)
+                updated_domains.append(domain)
+            except Exception as e:
+                log(f"同步证书文件至站点 {domain} 失败: {e}")
+
+        if updated_domains:
+            reload_openresty()
+            log(f"已同步导入证书文件并重载 OpenResty，生效站点: {', '.join(updated_domains)}")
+    return updated_domains
 
 @app.route('/api/ssl/import', methods=['POST'])
 def api_ssl_import():
@@ -3669,10 +4109,19 @@ def api_ssl_import():
         if filename.endswith('.zip') or file_bytes.startswith(b'PK\x03\x04'):
             try:
                 with zipfile.ZipFile(io.BytesIO(file_bytes), 'r') as zf:
+                    infolist = zf.infolist()
+                    if len(infolist) > 200:
+                        return jsonify({"success": False, "error": "ZIP 压缩包包含文件数量过多（上限 200 个），已拒绝解析"}), 400
+                    total_uncompressed = sum(info.file_size for info in infolist)
+                    if total_uncompressed > 20 * 1024 * 1024:
+                        return jsonify({"success": False, "error": "ZIP 解压后总大小超过 20MB 安全上限，已拒绝解析"}), 400
                     zip_entries = defaultdict(dict)
                     manifest_data = None
                     
-                    for name in zf.namelist():
+                    for info in infolist:
+                        name = info.filename
+                        if info.file_size > 2 * 1024 * 1024:
+                            continue
                         if '__MACOSX' in name or name.endswith('.DS_Store') or name.endswith('/'):
                             continue
                         
@@ -3761,7 +4210,8 @@ def api_ssl_import():
                     if not items_to_import and manifest_data and isinstance(manifest_data.get('certificates'), list):
                         items_to_import = manifest_data.get('certificates')
             except Exception as e:
-                return jsonify({"success": False, "error": f"解析 ZIP 压缩包失败: {str(e)}"}), 400
+                log(f"解析 SSL ZIP 压缩包异常: {e}")
+                return jsonify({"success": False, "error": "解析 ZIP 压缩包失败，请确认文件格式有效"}), 400
         else:
             # 可能是 JSON 文件
             try:
@@ -3780,7 +4230,8 @@ def api_ssl_import():
                 elif isinstance(bundle_json, list):
                     items_to_import = bundle_json
             except Exception as e:
-                return jsonify({"success": False, "error": f"上传的 JSON 文件解析失败: {str(e)}"}), 400
+                log(f"解析上传的 SSL JSON 文件异常: {e}")
+                return jsonify({"success": False, "error": "上传的 JSON 文件格式无效"}), 400
 
     # 2. 尝试从表单 bundle_json 或 JSON body 读取
     if not items_to_import:
@@ -3801,7 +4252,8 @@ def api_ssl_import():
                 elif isinstance(bundle_json, list):
                     items_to_import = bundle_json
             except Exception as e:
-                return jsonify({"success": False, "error": f"粘贴的 JSON 内容格式错误: {str(e)}"}), 400
+                log(f"解析粘贴的 SSL JSON 内容异常: {e}")
+                return jsonify({"success": False, "error": "粘贴的 JSON 内容格式无效"}), 400
 
     if not items_to_import and request.is_json:
         req_json = request.get_json()
@@ -3844,6 +4296,7 @@ def api_ssl_import():
 
     success_count = 0
     imported_ids = []
+    imported_certs = []
     errors = []
 
     try:
@@ -3975,6 +4428,16 @@ def api_ssl_import():
                 row_id = c.lastrowid
 
             imported_ids.append(row_id)
+            cert_patterns = [p_domain]
+            for extra_d in re.split(r'[\s,;]+', str(domains or "")):
+                if extra_d.strip() and extra_d.strip() not in cert_patterns:
+                    cert_patterns.append(extra_d.strip())
+            imported_certs.append({
+                "ssl_id": row_id,
+                "patterns": cert_patterns,
+                "pem": pem,
+                "private_key": priv_key
+            })
             success_count += 1
             log(f"证书 {p_domain} 已成功导入 1Panel (SSL ID: {row_id}, AutoRenew: {auto_renew})")
 
@@ -3982,16 +4445,19 @@ def api_ssl_import():
     except Exception as e:
         conn.rollback()
         log(f"导入证书写入数据库异常: {e}")
-        return jsonify({"success": False, "error": f"写入 1Panel 数据库失败: {str(e)}"}), 500
+        return jsonify({"success": False, "error": "写入 1Panel 数据库失败，请查看服务端日志"}), 500
     finally:
         conn.close()
+
+    synced_domains = _sync_imported_certs_to_openresty(imported_certs)
 
     return jsonify({
         "success": True,
         "imported_count": success_count,
         "imported_ids": imported_ids,
+        "synced_domains": synced_domains,
         "errors": errors,
-        "message": f"成功导入 {success_count} 张证书！已完整恢复状态并保持自动续签"
+        "message": f"成功导入 {success_count} 张证书！" + (f" 已自动热更新站点证书: {', '.join(synced_domains)}" if synced_domains else "已完整恢复状态并保持自动续签")
     })
 
 @app.route('/api/domain/<domain>/ssl_cert', methods=['POST'])
@@ -4050,29 +4516,35 @@ def detail(domain):
             auth['ssl_enabled'] = real_ssl_state
             save_data(data)
                 
+    _, _, expected_container = get_domain_sso_profile(auth)
+    actual_container = auth.get('container_name') or expected_container
     rc, out, err = run_cmd_args([
         "docker", "ps", 
-        "--filter", f"name={GLOBAL_SSO_CONTAINER}", 
+        "--filter", f"name=^/{actual_container}$", 
         "--format", "{{.Status}}"
     ])
     auth['status'] = out.strip() or "全局 SSO 运行中"
     return render_template('detail.html', domain=domain, auth=auth)
 
 def async_cleanup_domain_resources(client_id, container_name, domain):
-    """在后台线程中清理站点专属资源，保留共享代理和 1Panel 业务网站。"""
-    # 当前双代理均为全局共享容器，删除站点时不得停止任何一个代理池。
-    if container_name and container_name not in (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER):
+    """在后台线程中清理站点专属资源，保留共享代理和 1Panel 业务网站，并同步收敛全局 SSO 白名单。"""
+    if container_name and container_name not in ALL_GLOBAL_SSO_CONTAINERS:
         try:
             stop_oauth2_container(container_name)
         except Exception as e:
             log(f"[后台释放] 删除容器 {container_name} 异常: {e}")
             
-    # 仅清理非全局 client
-    if client_id and client_id not in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id and client_id not in ALL_GLOBAL_SSO_CLIENTS:
         try:
             delete_keycloak_client(client_id)
         except Exception as e:
             log(f"[后台释放] 删除 Keycloak Client {client_id} 异常: {e}")
+
+    if not _in_test_env():
+        try:
+            ensure_global_sso_container()
+        except Exception as e:
+            log(f"[后台释放] 同步全局 SSO 白名单提示: {e}")
             
     if domain:
         log(f"[后台释放] 保留 1Panel 网站 {domain}，避免删除用户业务站点")
@@ -4114,14 +4586,22 @@ def delete(domain):
     sync_site_policy_to_keycloak_theme()
     log(f"域名 {domain} 已立即从配置文件中移除保存")
     
-    # 2. 清理 Nginx 反代配置
+    # 2. 清理 Nginx 反代配置并恢复此前隔离的 1Panel 原生反代文件 (.kam-disabled)
     proxy_conf = get_proxy_conf_path(domain)
-    if proxy_conf and os.path.exists(proxy_conf):
-        try:
-            os.remove(proxy_conf)
-            reload_openresty()
-        except Exception as e:
-            log(f"清理站点 Nginx 配置文件异常: {e}")
+    if proxy_conf:
+        with _nginx_lock:
+            try:
+                if os.path.exists(proxy_conf):
+                    os.remove(proxy_conf)
+                proxy_dir = os.path.dirname(proxy_conf)
+                if os.path.isdir(proxy_dir):
+                    for fname in os.listdir(proxy_dir):
+                        if fname.endswith(".kam-disabled"):
+                            orig_name = fname[:-len(".kam-disabled")]
+                            os.replace(os.path.join(proxy_dir, fname), os.path.join(proxy_dir, orig_name))
+                reload_openresty()
+            except Exception as e:
+                log(f"清理站点 Nginx 配置文件异常: {e}")
         
     # 3. 异步清理非共享 Keycloak 资源；1Panel 站点保留供业务继续使用。
     threading.Thread(
@@ -4141,7 +4621,7 @@ def delete(domain):
 def api_toggle(domain, feature):
     domain = domain.strip().lower()
     if not is_valid_domain(domain):
-        return json.dumps({"success": False, "error": "域名格式非法"}), 400
+        return jsonify({"success": False, "error": "域名格式非法"}), 400
 
     enabled_str = request.form.get('enabled', 'false')
     enabled = enabled_str.lower() == 'true'
@@ -4150,7 +4630,7 @@ def api_toggle(domain, feature):
     with _data_lock:
         data = load_data()
         if domain not in data:
-            return json.dumps({"success": False, "error": "域名配置不存在"})
+            return jsonify({"success": False, "error": "域名配置不存在"})
 
         auth = data[domain]
 
@@ -4174,7 +4654,7 @@ def api_toggle(domain, feature):
                 with open(proxy_conf, 'r') as f:
                     content = f.read()
                 matches = re.findall(r'proxy_pass\s+http://(\[[0-9a-fA-F:]+\]|[^:/;\s]+):([0-9]+);', content)
-                excluded_ports = {str(oauth_port), str(GLOBAL_SSO_PORT), str(GLOBAL_PASSKEY_SSO_PORT)}
+                excluded_ports = {str(oauth_port)} | {str(p) for p in ALL_GLOBAL_SSO_PORTS}
                 for h, p in matches:
                     if p not in excluded_ports:
                         target_host = h.strip('[]')
@@ -4199,13 +4679,13 @@ def api_toggle(domain, feature):
         ok = toggle_nginx_ssl(domain, enabled, ssl_id=target_ssl_id)
         new_conf = None
     else:
-        return json.dumps({"success": False, "error": "无效的控制类型"})
+        return jsonify({"success": False, "error": "无效的控制类型"})
 
     # 阶段3：持锁重读-合并-保存，避免覆盖并发写入
     with _data_lock:
         data = load_data()
         if domain not in data:
-            return json.dumps({"success": False, "error": "域名配置已被移除"})
+            return jsonify({"success": False, "error": "域名配置已被移除"})
         auth = data[domain]
         auth['target_host'] = target_host
         auth['target_port'] = target_port
@@ -4217,7 +4697,7 @@ def api_toggle(domain, feature):
                 except (ValueError, TypeError):
                     pass
             if not ok:
-                return json.dumps({"success": False, "error": "1Panel SSL 设置失败，请确认 1Panel 网站与证书配置"})
+                return jsonify({"success": False, "error": "1Panel SSL 设置失败，请确认 1Panel 网站与证书配置"})
             auth['ssl_enabled'] = enabled
             save_data(data)
             if bool(enabled) != old_ssl_enabled:
@@ -4225,14 +4705,14 @@ def api_toggle(domain, feature):
                     target=lambda: ensure_global_sso_container(),
                     daemon=True
                 ).start()
-            return json.dumps({"success": True, "ssl_enabled": enabled, "ssl_id": auth.get('ssl_id', 0)})
+            return jsonify({"success": True, "ssl_enabled": enabled, "ssl_id": auth.get('ssl_id', 0)})
 
         if not new_conf:
-            return json.dumps({"success": False, "error": "更新 Nginx 配置失败"})
+            return jsonify({"success": False, "error": "更新 Nginx 配置失败"})
         auth['proxy_enabled' if feature == 'proxy' else 'auth_enabled'] = enabled
         auth['nginx_config'] = new_conf
         save_data(data)
-        return json.dumps({"success": True, "nginx_config": new_conf})
+        return jsonify({"success": True, "nginx_config": new_conf})
 
 @app.route('/api/domain/<domain>/auth_methods', methods=['POST'])
 def api_update_domain_auth_methods(domain):
@@ -4256,10 +4736,10 @@ def api_update_domain_auth_methods(domain):
         auth['allow_passkey'] = allow_passkey
         auth['allow_password'] = allow_password
 
-        is_pure_pk = allow_passkey and not allow_password
-        oauth_port = GLOBAL_PASSKEY_SSO_PORT if is_pure_pk else GLOBAL_SSO_PORT
-        client_id = GLOBAL_PASSKEY_SSO_CLIENT_ID if is_pure_pk else GLOBAL_SSO_CLIENT_ID
-        container_name = GLOBAL_PASSKEY_SSO_CONTAINER if is_pure_pk else GLOBAL_SSO_CONTAINER
+        oauth_port, client_id, container_name = get_domain_sso_profile({
+            'allow_passkey': allow_passkey,
+            'allow_password': allow_password
+        })
 
         auth['oauth_port'] = oauth_port
         auth['client_id'] = client_id
@@ -4373,7 +4853,7 @@ def api_list():
             safe_auths[domain] = {k: v for k, v in auth.items() if k not in ('client_secret', 'cookie_secret')}
         else:
             safe_auths[domain] = auth
-    return json.dumps(safe_auths)
+    return jsonify(safe_auths)
 
 
 @app.route('/ssl')
@@ -4387,12 +4867,34 @@ def users_page():
 # ─── Keycloak 用户与角色权限管理 API ───
 _USERS_CACHE = {"data": None, "expires_at": 0}
 _USERS_CACHE_LOCK = threading.Lock()
+_USERS_FETCH_LOCK = threading.Lock()
+_USER_ENRICH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="kam-user-enrich")
 
 def invalidate_users_cache():
     global _USERS_CACHE
     with _USERS_CACHE_LOCK:
         _USERS_CACHE["data"] = None
         _USERS_CACHE["expires_at"] = 0
+
+def _fetch_realm_roles_user_map():
+    """通过 Realm 角色列表反查用户角色归属，将 N 次单用户角色请求降为 R 次角色成员查询（失败返回 None 供降级）"""
+    roles_data, r_code, _ = call_keycloak_api("roles", "GET")
+    if r_code != 200 or not isinstance(roles_data, list):
+        return None
+    user_roles_map = defaultdict(list)
+    for role_obj in roles_data:
+        rname = (role_obj.get("name") or "").strip()
+        if not rname:
+            continue
+        encoded_name = quote(rname, safe="")
+        members, m_code, _ = _fetch_all_keycloak_items(f"roles/{encoded_name}/users")
+        if m_code != 200 or not isinstance(members, list):
+            return None
+        for m in members:
+            uid = m.get("id")
+            if uid and rname not in user_roles_map[uid]:
+                user_roles_map[uid].append(rname)
+    return user_roles_map
 
 @app.route('/api/users')
 def api_users():
@@ -4406,112 +4908,130 @@ def api_users():
     except (ValueError, TypeError):
         max_count = 100
     force = request.args.get('force', 'false').lower() in ['true', '1']
-    
+    is_cacheable_full = (not search and first == 0)
+
     # 若为常规全量列表且无搜索词，且未强制刷新，优先返回服务端短期内存缓存（30 秒有效）
-    if not search and first == 0 and not force:
+    if is_cacheable_full and not force:
         now = time.time()
         with _USERS_CACHE_LOCK:
             if _USERS_CACHE["data"] and now < _USERS_CACHE["expires_at"]:
-                return json.dumps(_USERS_CACHE["data"])
-                
-    has_explicit_paging = ('first' in request.args) or ('max' in request.args)
-    if has_explicit_paging:
-        params = {"first": first, "max": max_count, "briefRepresentation": "false"}
-        if search:
-            params["search"] = search
-        data, code, err = call_keycloak_api("users", "GET", params=params)
-    else:
-        params = {"briefRepresentation": "false"}
-        if search:
-            params["search"] = search
-        data, code, err = _fetch_all_keycloak_items("users", params=params)
-    if code != 200 or not isinstance(data, list):
-        return json.dumps({"success": False, "error": err or "获取用户列表失败", "users": []})
-        
-    admin_user, _, _ = get_keycloak_admin_credentials()
-    
-    def enrich_single_user(u):
-        uid = u.get("id")
-        username = u.get("username", "")
-        email = u.get("email", "")
-        enabled = bool(u.get("enabled", True))
-        created_ts = u.get("createdTimestamp", 0)
-        req_actions = u.get("requiredActions", [])
-        
-        has_passkey = False
-        passkey_count = 0
-        has_password = False
-        
-        # 并发查询用户绑定的凭据
-        creds_data, creds_code, _ = call_keycloak_api(f"users/{uid}/credentials", "GET")
-        if creds_code == 200 and isinstance(creds_data, list):
-            for c in creds_data:
-                ctype = c.get("type", "").lower()
-                if "webauthn" in ctype:
-                    has_passkey = True
-                    passkey_count += 1
-                elif ctype == "password":
-                    has_password = True
-                    
-        # 并发查询用户的 Realm 角色
-        roles_list = []
-        is_admin = (username == admin_user)
-        roles_data, roles_code, _ = call_keycloak_api(f"users/{uid}/role-mappings/realm", "GET")
-        if roles_code == 200 and isinstance(roles_data, list):
-            for r in roles_data:
-                rname = r.get("name", "")
-                if rname:
-                    roles_list.append(rname)
-                    if rname == "admin":
-                        is_admin = True
-                        
-        # 解析用户站点访问权限
-        attrs = u.get("attributes") or {}
-        has_sites_attr = isinstance(attrs, dict) and ("allowed_sites" in attrs)
-        if not has_sites_attr:
-            user_sites = ["*"]
+                return jsonify(_USERS_CACHE["data"])
+
+    def _compute_users_payload():
+        has_explicit_paging = ('first' in request.args) or ('max' in request.args)
+        if has_explicit_paging:
+            params = {"first": first, "max": max_count, "briefRepresentation": "false"}
+            if search:
+                params["search"] = search
+            data, code, err = call_keycloak_api("users", "GET", params=params)
         else:
-            allowed_sites_attr = attrs.get("allowed_sites")
-            user_sites = []
-            if isinstance(allowed_sites_attr, str):
-                user_sites = [s.strip() for s in allowed_sites_attr.split(",") if s.strip()]
-            elif isinstance(allowed_sites_attr, list):
-                for item in allowed_sites_attr:
-                    if isinstance(item, str):
-                        for sub in item.split(","):
-                            if sub.strip():
-                                user_sites.append(sub.strip())
+            params = {"briefRepresentation": "false"}
+            if search:
+                params["search"] = search
+            data, code, err = _fetch_all_keycloak_items("users", params=params)
+        if code != 200 or not isinstance(data, list):
+            return {"success": False, "error": err or "获取用户列表失败", "users": []}, False
 
-        all_sites_access = ("*" in user_sites) or is_admin
-                        
-        return {
-            "id": uid,
-            "username": username,
-            "email": email,
-            "enabled": enabled,
-            "created_timestamp": created_ts,
-            "has_passkey": has_passkey,
-            "passkey_count": passkey_count,
-            "has_password": has_password,
-            "required_actions": req_actions,
-            "roles": roles_list,
-            "is_admin": is_admin,
-            "allowed_sites": user_sites,
-            "all_sites_access": all_sites_access
-        }
+        admin_user, _, _ = get_keycloak_admin_credentials()
+        # 优先按 Realm 角色反查用户角色映射（当用户数较多时显著消除 N+1 请求放大）
+        bulk_roles_map = _fetch_realm_roles_user_map() if len(data) > 5 else None
 
-    # 使用高性能线程池并发处理所有用户的凭据与权限详情
-    max_workers = min(10, max(2, len(data)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        enriched_users = list(executor.map(enrich_single_user, data))
-        
-    res_obj = {"success": True, "users": enriched_users, "total": len(enriched_users)}
-    if not search and first == 0:
-        with _USERS_CACHE_LOCK:
-            _USERS_CACHE["data"] = res_obj
-            _USERS_CACHE["expires_at"] = time.time() + 30
-            
-    return json.dumps(res_obj)
+        def enrich_single_user(u):
+            uid = u.get("id")
+            username = u.get("username", "")
+            email = u.get("email", "")
+            enabled = bool(u.get("enabled", True))
+            created_ts = u.get("createdTimestamp", 0)
+            req_actions = u.get("requiredActions", [])
+
+            has_passkey = False
+            passkey_count = 0
+            has_password = False
+
+            # 并发查询用户绑定的凭据
+            creds_data, creds_code, _ = call_keycloak_api(f"users/{uid}/credentials", "GET")
+            if creds_code == 200 and isinstance(creds_data, list):
+                for c in creds_data:
+                    ctype = c.get("type", "").lower()
+                    if "webauthn" in ctype:
+                        has_passkey = True
+                        passkey_count += 1
+                    elif ctype == "password":
+                        has_password = True
+
+            # 查询用户的 Realm 角色（优先命中批量角色反查映射，未命中时降级单用户查询）
+            roles_list = []
+            is_admin = (username == admin_user)
+            if bulk_roles_map is not None:
+                roles_list = list(bulk_roles_map.get(uid, []))
+                if "admin" in roles_list:
+                    is_admin = True
+            else:
+                roles_data, roles_code, _ = call_keycloak_api(f"users/{uid}/role-mappings/realm", "GET")
+                if roles_code == 200 and isinstance(roles_data, list):
+                    for r in roles_data:
+                        rname = r.get("name", "")
+                        if rname:
+                            roles_list.append(rname)
+                            if rname == "admin":
+                                is_admin = True
+
+            # 解析用户站点访问权限
+            attrs = u.get("attributes") or {}
+            has_sites_attr = isinstance(attrs, dict) and ("allowed_sites" in attrs)
+            if not has_sites_attr:
+                user_sites = ["*"]
+            else:
+                allowed_sites_attr = attrs.get("allowed_sites")
+                user_sites = []
+                if isinstance(allowed_sites_attr, str):
+                    user_sites = [s.strip() for s in allowed_sites_attr.split(",") if s.strip() and s.strip() != "__none__"]
+                elif isinstance(allowed_sites_attr, list):
+                    for item in allowed_sites_attr:
+                        if isinstance(item, str):
+                            for sub in item.split(","):
+                                st = sub.strip()
+                                if st and st != "__none__":
+                                    user_sites.append(st)
+
+            all_sites_access = ("*" in user_sites) or is_admin
+
+            return {
+                "id": uid,
+                "username": username,
+                "email": email,
+                "enabled": enabled,
+                "created_timestamp": created_ts,
+                "has_passkey": has_passkey,
+                "passkey_count": passkey_count,
+                "has_password": has_password,
+                "required_actions": req_actions,
+                "roles": roles_list,
+                "is_admin": is_admin,
+                "allowed_sites": user_sites,
+                "all_sites_access": all_sites_access
+            }
+
+        enriched_users = list(_USER_ENRICH_EXECUTOR.map(enrich_single_user, data))
+        return {"success": True, "users": enriched_users, "total": len(enriched_users)}, True
+
+    # 对全量可缓存请求执行完整 Singleflight（二次判缓存 -> 拉取 -> 回填缓存全程在 _USERS_FETCH_LOCK 内）
+    if is_cacheable_full:
+        with _USERS_FETCH_LOCK:
+            if not force:
+                now_chk = time.time()
+                with _USERS_CACHE_LOCK:
+                    if _USERS_CACHE["data"] and now_chk < _USERS_CACHE["expires_at"]:
+                        return jsonify(_USERS_CACHE["data"])
+            res_obj, ok = _compute_users_payload()
+            if ok:
+                with _USERS_CACHE_LOCK:
+                    _USERS_CACHE["data"] = res_obj
+                    _USERS_CACHE["expires_at"] = time.time() + 30
+            return jsonify(res_obj)
+
+    res_obj, _ = _compute_users_payload()
+    return jsonify(res_obj)
 
 @app.route('/api/users/create', methods=['POST'])
 def api_users_create():
@@ -4523,10 +5043,10 @@ def api_users_create():
     is_admin = request.form.get('is_admin', 'false').lower() in ['true', '1', 'on']
     
     if not username:
-        return json.dumps({"success": False, "error": "用户名不能为空"})
+        return jsonify({"success": False, "error": "用户名不能为空"})
         
     if not re.match(r'^[a-zA-Z0-9_\.\@\-]+$', username):
-        return json.dumps({"success": False, "error": "用户名仅支持字母、数字、点、下划线和连字符"})
+        return jsonify({"success": False, "error": "用户名仅支持字母、数字、点、下划线和连字符"})
         
     req_actions = []
     if require_passkey:
@@ -4553,7 +5073,7 @@ def api_users_create():
         err_msg = err or "创建用户失败"
         if isinstance(data, dict) and data.get("errorMessage"):
             err_msg = data["errorMessage"]
-        return json.dumps({"success": False, "error": err_msg})
+        return jsonify({"success": False, "error": err_msg})
         
     # 查询刚创建的用户获取其 ID
     created_id = None
@@ -4561,16 +5081,23 @@ def api_users_create():
     if u_code == 200 and isinstance(u_list, list) and u_list:
         created_id = u_list[0].get("id")
         
-    # 若勾选管理员角色，赋予 admin Realm 角色
-    if created_id and is_admin:
-        r_data, r_code, _ = call_keycloak_api("roles/admin", "GET")
-        if r_code == 200 and isinstance(r_data, dict):
-            call_keycloak_api(f"users/{created_id}/role-mappings/realm", "POST", json_data=[r_data])
+    # 若勾选管理员角色，赋予 admin Realm 角色；失败时回滚新建账号防止权限半成态
+    if is_admin:
+        role_assigned = False
+        if created_id:
+            r_data, r_code, _ = call_keycloak_api("roles/admin", "GET")
+            if r_code == 200 and isinstance(r_data, dict):
+                _, m_code, _ = call_keycloak_api(f"users/{created_id}/role-mappings/realm", "POST", json_data=[r_data])
+                role_assigned = m_code in (200, 204)
+        if not role_assigned:
+            if created_id:
+                call_keycloak_api(f"users/{created_id}", "DELETE")
+            return jsonify({"success": False, "error": "授予管理员角色失败，已回滚用户创建"}), 500
             
     invalidate_users_cache()
     sync_all_sites_permissions()
     log(f"成功创建 Keycloak 用户: {username} (Passkey绑定预置: {require_passkey}, 管理员: {is_admin})")
-    return json.dumps({"success": True, "msg": f"用户 {username} 创建成功", "user_id": created_id})
+    return jsonify({"success": True, "msg": f"用户 {username} 创建成功", "user_id": created_id})
 
 @app.route('/api/users/<user_id>/toggle', methods=['POST'])
 def api_users_toggle(user_id):
@@ -4581,11 +5108,11 @@ def api_users_toggle(user_id):
     u_data, u_code, _ = call_keycloak_api(f"users/{user_id}", "GET")
     if u_code == 200 and isinstance(u_data, dict):
         if not enabled and (u_data.get("username") or "").strip().lower() == (admin_user or "").strip().lower():
-            return json.dumps({"success": False, "error": "禁止停用系统超级管理员账号"})
+            return jsonify({"success": False, "error": "禁止停用系统超级管理员账号"})
             
     data, code, err = call_keycloak_api(f"users/{user_id}", "PUT", json_data={"enabled": enabled})
     if code not in (200, 204):
-        return json.dumps({"success": False, "error": err or "更新用户状态失败"})
+        return jsonify({"success": False, "error": err or "更新用户状态失败"})
 
     if not enabled:
         # 停用账号时立即吊销该用户在 Keycloak 中的全部活跃 SSO 会话
@@ -4594,7 +5121,7 @@ def api_users_toggle(user_id):
     invalidate_users_cache()
     sync_all_sites_permissions()
     log(f"用户状态已更新: {user_id} -> {'启用' if enabled else '停用'}")
-    return json.dumps({"success": True, "enabled": enabled})
+    return jsonify({"success": True, "enabled": enabled})
 
 @app.route('/api/users/<user_id>/delete', methods=['POST'])
 def api_users_delete(user_id):
@@ -4602,18 +5129,18 @@ def api_users_delete(user_id):
     u_data, u_code, _ = call_keycloak_api(f"users/{user_id}", "GET")
     if u_code == 200 and isinstance(u_data, dict):
         if (u_data.get("username") or "").strip().lower() == (admin_user or "").strip().lower():
-            return json.dumps({"success": False, "error": "禁止删除系统超级管理员账号"})
+            return jsonify({"success": False, "error": "禁止删除系统超级管理员账号"})
 
     # 删除前先吊销用户在 Keycloak 中的全部活跃 SSO 会话
     call_keycloak_api(f"users/{user_id}/logout", "POST")
     data, code, err = call_keycloak_api(f"users/{user_id}", "DELETE")
     if code not in (200, 204):
-        return json.dumps({"success": False, "error": err or "删除用户失败"})
+        return jsonify({"success": False, "error": err or "删除用户失败"})
         
     invalidate_users_cache()
     sync_all_sites_permissions()
     log(f"用户已成功删除: {user_id}")
-    return json.dumps({"success": True, "msg": "用户已彻底删除"})
+    return jsonify({"success": True, "msg": "用户已彻底删除"})
 
 @app.route('/api/users/<user_id>/reset_password', methods=['POST'])
 def api_users_reset_password(user_id):
@@ -4631,25 +5158,25 @@ def api_users_reset_password(user_id):
         }
         _, p_code, p_err = call_keycloak_api(f"users/{user_id}/reset-password", "PUT", json_data=pwd_payload)
         if p_code not in (200, 204):
-            return json.dumps({"success": False, "error": p_err or "重置密码失败"})
+            return jsonify({"success": False, "error": p_err or "重置密码失败"})
             
     # 2. 清除旧 Passkey 凭据（若勾选）
     if clear_passkey:
         creds_data, c_code, _ = call_keycloak_api(f"users/{user_id}/credentials", "GET")
         if c_code != 200 or not isinstance(creds_data, list):
-            return json.dumps({"success": False, "error": "读取用户凭据失败，未清除 Passkey"})
+            return jsonify({"success": False, "error": "读取用户凭据失败，未清除 Passkey"})
         for c in creds_data:
             if "webauthn" in c.get("type", "").lower():
                 cid = c.get("id")
                 if cid:
                     _, d_code, d_err = call_keycloak_api(f"users/{user_id}/credentials/{cid}", "DELETE")
                     if d_code not in (200, 204):
-                        return json.dumps({"success": False, "error": d_err or "删除 Passkey 凭据失败"})
+                        return jsonify({"success": False, "error": d_err or "删除 Passkey 凭据失败"})
                         
     # 3. 设置必填操作：要求下次登录绑定 Passkey
     u_data, u_code, u_err = call_keycloak_api(f"users/{user_id}", "GET")
     if u_code != 200 or not isinstance(u_data, dict):
-        return json.dumps({"success": False, "error": u_err or "读取用户必需操作失败"})
+        return jsonify({"success": False, "error": u_err or "读取用户必需操作失败"})
     actions = u_data.get("requiredActions", []) or []
     old_actions = list(actions)
     passkey_action = "webauthn-register-passwordless"
@@ -4661,11 +5188,14 @@ def api_users_reset_password(user_id):
         u_data["requiredActions"] = actions
         _, u_code, u_err = call_keycloak_api(f"users/{user_id}", "PUT", json_data=u_data)
         if u_code not in (200, 204):
-            return json.dumps({"success": False, "error": u_err or "更新 Passkey 必需操作失败"})
+            return jsonify({"success": False, "error": u_err or "更新 Passkey 必需操作失败"})
             
+    if new_password or clear_passkey:
+        # 密码重置或旧 Passkey 清除后立即吊销该用户现有活跃会话
+        call_keycloak_api(f"users/{user_id}/logout", "POST")
     invalidate_users_cache()
     log(f"用户凭据与密码重置成功: {user_id}")
-    return json.dumps({"success": True, "msg": "密码与凭据设置已成功生效"})
+    return jsonify({"success": True, "msg": "密码与凭据设置已成功生效"})
 
 # ─── 角色列表内存缓存 ───
 _ROLES_CACHE = {"data": None, "expires_at": 0}
@@ -4676,11 +5206,11 @@ def api_roles():
     now = time.time()
     with _ROLES_CACHE_LOCK:
         if _ROLES_CACHE["data"] and now < _ROLES_CACHE["expires_at"]:
-            return json.dumps(_ROLES_CACHE["data"])
+            return jsonify(_ROLES_CACHE["data"])
 
     data, code, err = _fetch_all_keycloak_items("roles")
     if code != 200 or not isinstance(data, list):
-        return json.dumps({"success": False, "error": err or "获取角色列表失败", "roles": []})
+        return jsonify({"success": False, "error": err or "获取角色列表失败", "roles": []})
     roles = []
     for r in data:
         rname = r.get("name", "")
@@ -4694,7 +5224,7 @@ def api_roles():
     with _ROLES_CACHE_LOCK:
         _ROLES_CACHE["data"] = res_obj
         _ROLES_CACHE["expires_at"] = now + 60 # 缓存 60 秒
-    return json.dumps(res_obj)
+    return jsonify(res_obj)
 
 
 @app.route('/api/users/<user_id>/roles', methods=['POST'])
@@ -4705,13 +5235,13 @@ def api_users_update_roles(user_id):
     # 1. 获取所有可用的 Realm 角色
     all_roles, r_code, _ = _fetch_all_keycloak_items("roles")
     if r_code != 200 or not isinstance(all_roles, list):
-        return json.dumps({"success": False, "error": "获取角色元数据失败"})
+        return jsonify({"success": False, "error": "获取角色元数据失败"})
     role_map = {r["name"]: r for r in all_roles if "name" in r}
     
     # 2. 获取用户当前已有的 Realm 角色
     curr_roles, c_code, _ = call_keycloak_api(f"users/{user_id}/role-mappings/realm", "GET")
     if c_code != 200 or not isinstance(curr_roles, list):
-        return json.dumps({"success": False, "error": "获取用户当前角色失败，未执行更新"})
+        return jsonify({"success": False, "error": "获取用户当前角色失败，未执行更新"})
     curr_role_names = set(r["name"] for r in curr_roles if "name" in r)
     
     # 3. 计算需要新增和删除的角色
@@ -4721,33 +5251,56 @@ def api_users_update_roles(user_id):
     if to_add:
         _, add_code, add_err = call_keycloak_api(f"users/{user_id}/role-mappings/realm", "POST", json_data=to_add)
         if add_code not in (200, 204):
-            return json.dumps({"success": False, "error": add_err or "添加用户角色失败"})
+            return jsonify({"success": False, "error": add_err or "添加用户角色失败"})
     if to_remove:
         _, remove_code, remove_err = call_keycloak_api(f"users/{user_id}/role-mappings/realm", "DELETE", json_data=to_remove)
         if remove_code not in (200, 204):
-            return json.dumps({"success": False, "error": remove_err or "移除用户角色失败"})
+            return jsonify({"success": False, "error": remove_err or "移除用户角色失败"})
         
     invalidate_users_cache()
     sync_all_sites_permissions()
     log(f"用户角色权限已更新: {user_id} -> {target_roles}")
-    return json.dumps({"success": True, "msg": "用户角色权限更新成功"})
+    return jsonify({"success": True, "msg": "用户角色权限更新成功"})
 
 @app.route('/api/users/<user_id>/sites', methods=['POST'])
 def api_users_update_sites(user_id):
-    sites_raw = request.form.get('sites', '*').strip()
-    if sites_raw == '*' or not sites_raw:
+    sites_raw = request.form.get('sites', '').strip()
+    if sites_raw == '*':
         sites_list = ['*']
+        display_sites = ['*']
+    elif not sites_raw or sites_raw == '__none__':
+        # 显式撤销该用户的全部站点权限（写入占位标记确保 Keycloak 不删除属性键而回退为全放行）
+        sites_list = ['__none__']
+        display_sites = []
     else:
-        sites_list = [s.strip() for s in sites_raw.split(',') if s.strip()]
-        if not sites_list:
+        parsed_domains = []
+        for s in sites_raw.split(','):
+            dom = s.strip().lower()
+            if not dom or dom == '__none__':
+                continue
+            if dom == '*':
+                parsed_domains = ['*']
+                break
+            if not is_valid_domain(dom):
+                return jsonify({"success": False, "error": f"站点域名格式非法: {dom}"}), 400
+            if dom not in parsed_domains:
+                parsed_domains.append(dom)
+        if parsed_domains == ['*']:
             sites_list = ['*']
+            display_sites = ['*']
+        elif not parsed_domains:
+            sites_list = ['__none__']
+            display_sites = []
+        else:
+            sites_list = parsed_domains
+            display_sites = parsed_domains
 
     # 确保 Keycloak 声明式用户属性已注册 allowed_sites
     ensure_keycloak_user_profile_allowed_sites()
 
     u_data, u_code, u_err = call_keycloak_api(f"users/{user_id}", "GET")
     if u_code != 200 or not isinstance(u_data, dict):
-        return json.dumps({"success": False, "error": u_err or "获取用户信息失败"})
+        return jsonify({"success": False, "error": u_err or "获取用户信息失败"})
 
     admin_user, _, _ = get_keycloak_admin_credentials()
     username = u_data.get("username", "")
@@ -4761,12 +5314,12 @@ def api_users_update_sites(user_id):
 
     p_data, p_code, p_err = call_keycloak_api(f"users/{user_id}", "PUT", json_data=u_data)
     if p_code not in (200, 204):
-        return json.dumps({"success": False, "error": p_err or "更新用户站点权限失败"})
+        return jsonify({"success": False, "error": p_err or "更新用户站点权限失败"})
 
     invalidate_users_cache()
     sync_all_sites_permissions()
-    log(f"用户站点访问权限已更新: {username} -> {sites_list}")
-    return json.dumps({"success": True, "msg": f"用户 {username} 站点权限已成功更新", "allowed_sites": sites_list})
+    log(f"用户站点访问权限已更新: {username} -> {display_sites}")
+    return jsonify({"success": True, "msg": f"用户 {username} 站点权限已成功更新", "allowed_sites": display_sites})
 
 
 # ─── OIDC 客户端应用接入管理模块 ───
@@ -4777,23 +5330,33 @@ SYSTEM_RESERVED_CLIENT_IDS = {
 }
 
 def load_oidc_clients():
-    """读取本地 OIDC 客户端元数据缓存"""
-    if os.path.exists(OIDC_CLIENTS_FILE):
-        try:
-            with open(OIDC_CLIENTS_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+    """线程安全读取本地 OIDC 客户端元数据缓存"""
+    with _oidc_meta_lock:
+        if os.path.exists(OIDC_CLIENTS_FILE):
+            data = _read_json_file_safe(OIDC_CLIENTS_FILE, strict=False)
+            return data if isinstance(data, dict) else {}
+        return {}
 
 def save_oidc_clients(clients):
-    """原子保存本地 OIDC 客户端元数据"""
-    try:
-        atomic_write_json(OIDC_CLIENTS_FILE, clients)
+    """线程安全原子保存本地 OIDC 客户端元数据"""
+    with _oidc_meta_lock:
+        try:
+            if not clients and os.path.exists(OIDC_CLIENTS_FILE) and os.path.getsize(OIDC_CLIENTS_FILE) > 4:
+                _read_json_file_safe(OIDC_CLIENTS_FILE, strict=True)
+            atomic_write_json(OIDC_CLIENTS_FILE, clients)
+            return True
+        except Exception as e:
+            log(f"保存 OIDC 客户端元数据失败: {e}")
+            return False
+
+def _update_oidc_clients_atomic(mutator):
+    """在 _oidc_meta_lock 保护下原子执行 oidc_clients.json 的读-改-写，消除跨锁并发丢更新"""
+    with _oidc_meta_lock:
+        local_meta = load_oidc_clients()
+        changed = mutator(local_meta)
+        if changed is not False:
+            return save_oidc_clients(local_meta)
         return True
-    except Exception as e:
-        log(f"保存 OIDC 客户端元数据失败: {e}")
-        return False
 
 def get_keycloak_public_url():
     """获取 Keycloak 外部公网访问 URL"""
@@ -4947,7 +5510,7 @@ def api_list_oidc_clients():
         attrs = c.get("attributes") if isinstance(c.get("attributes"), dict) else {}
 
         # 是否为系统核心代理客户端
-        is_system = cid in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID)
+        is_system = cid in ALL_GLOBAL_SSO_CLIENTS
 
         result.append({
             "id": c_uuid,
@@ -4996,7 +5559,7 @@ def api_create_oidc_client():
     if not re.match(r'^[a-z0-9_-]{2,50}$', client_id):
         return jsonify({"success": False, "error": "Client ID 格式非法（仅支持 2-50 位字母、数字、下划线与连字符）"}), 400
 
-    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in ALL_GLOBAL_SSO_CLIENTS:
         return jsonify({"success": False, "error": "该 Client ID 为系统保留名称，禁止使用"}), 400
 
     # 检查是否已存在
@@ -5037,15 +5600,15 @@ def api_create_oidc_client():
     if c_code not in (200, 201, 204):
         return jsonify({"success": False, "error": c_err or "Keycloak 创建客户端失败"}), 500
 
-    local_meta = load_oidc_clients()
     now_iso = datetime.now().isoformat()
-    local_meta[client_id] = {
-        "name": name,
-        "auth_method": auth_method,
-        "description": description,
-        "created_at": now_iso
-    }
-    save_oidc_clients(local_meta)
+    def _add_meta(local_meta):
+        local_meta[client_id] = {
+            "name": name,
+            "auth_method": auth_method,
+            "description": description,
+            "created_at": now_iso
+        }
+    _update_oidc_clients_atomic(_add_meta)
 
     log(f"成功创建 OIDC 客户端应用: {name} ({client_id}), 认证策略: {auth_method}")
     return jsonify({
@@ -5060,7 +5623,7 @@ def api_create_oidc_client():
 def api_update_oidc_client(client_id):
     """更新指定 OIDC 客户端应用配置（重定向地址、注销白名单、认证流等）"""
     client_id = client_id.strip().lower()
-    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in ALL_GLOBAL_SSO_CLIENTS:
         return jsonify({"success": False, "error": "系统核心客户端禁止在此修改"}), 400
 
     clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
@@ -5104,13 +5667,13 @@ def api_update_oidc_client(client_id):
     if u_code not in (200, 204):
         return jsonify({"success": False, "error": u_err or "更新 Keycloak 客户端失败"}), 500
 
-    local_meta = load_oidc_clients()
-    if client_id not in local_meta:
-        local_meta[client_id] = {}
-    local_meta[client_id]["name"] = name
-    local_meta[client_id]["auth_method"] = auth_method
-    local_meta[client_id]["description"] = description
-    save_oidc_clients(local_meta)
+    def _upd_meta(local_meta):
+        if client_id not in local_meta:
+            local_meta[client_id] = {}
+        local_meta[client_id]["name"] = name
+        local_meta[client_id]["auth_method"] = auth_method
+        local_meta[client_id]["description"] = description
+    _update_oidc_clients_atomic(_upd_meta)
 
     log(f"已成功更新 OIDC 客户端应用: {name} ({client_id})")
     return jsonify({"success": True, "msg": f"客户端应用 '{name}' 已成功更新！"})
@@ -5119,7 +5682,7 @@ def api_update_oidc_client(client_id):
 def api_regenerate_oidc_client_secret(client_id):
     """一键重置指定 OIDC 客户端的 Client Secret"""
     client_id = client_id.strip().lower()
-    if client_id in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id in ALL_GLOBAL_SSO_CLIENTS:
         return jsonify({"success": False, "error": "系统核心代理客户端禁止重置密钥"}), 400
 
     clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
@@ -5140,26 +5703,27 @@ def api_regenerate_oidc_client_secret(client_id):
 def api_delete_oidc_client(client_id):
     """删除指定的 OIDC 客户端应用"""
     client_id = client_id.strip().lower()
-    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID):
+    if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in ALL_GLOBAL_SSO_CLIENTS:
         return jsonify({"success": False, "error": "系统核心客户端禁止删除"}), 400
 
     clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
-    local_meta = load_oidc_clients()
+
+    def _del_meta(local_meta):
+        if client_id in local_meta:
+            del local_meta[client_id]
+            return True
+        return False
 
     # 如果 Keycloak 中已不存在该客户端（例如已手动删除），直接清理本地元数据并返回成功
     if code != 200 or not isinstance(clients_res, list) or not clients_res:
-        if client_id in local_meta:
-            del local_meta[client_id]
-            save_oidc_clients(local_meta)
+        _update_oidc_clients_atomic(_del_meta)
         log(f"已清理本地 OIDC 客户端应用元数据: {client_id}")
         return jsonify({"success": True, "msg": f"客户端应用 '{client_id}' 已成功删除！"})
 
     c_uuid = clients_res[0].get("id")
     del_res, del_code, del_err = call_keycloak_api(f"clients/{c_uuid}", "DELETE")
     if del_code in (200, 204, 404):
-        if client_id in local_meta:
-            del local_meta[client_id]
-            save_oidc_clients(local_meta)
+        _update_oidc_clients_atomic(_del_meta)
         log(f"已成功删除 OIDC 客户端应用: {client_id}")
         return jsonify({"success": True, "msg": f"客户端应用 '{client_id}' 已成功删除！"})
 
@@ -5208,4 +5772,4 @@ if __name__ == '__main__':
         app.run(host='0.0.0.0', port=WEB_PORT, debug=True, threaded=True)
     else:
         from waitress import serve
-        serve(app, host='0.0.0.0', port=WEB_PORT, threads=16)
+        serve(app, host='0.0.0.0', port=WEB_PORT, threads=32)

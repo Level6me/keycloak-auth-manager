@@ -17,6 +17,17 @@ function escapeHtml(str) {
         .replace(/'/g, '&#39;');
 }
 
+function jsEscape(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/</g, '\\x3c');
+}
+
 // --- 1. Theme Management (Auto 🌓 / Light ☀️ / Dark 🌙) ---
 let themeMode = localStorage.getItem('abit_theme') || 'auto';
 
@@ -87,7 +98,13 @@ function showToast(message, type = 'info') {
     if (type === 'error' || type === 'danger') icon = '❌';
     if (type === 'warning') icon = '⚠️';
 
-    pill.innerHTML = `<span>${icon}</span> <span>${message}</span>`;
+    const iconSpan = document.createElement('span');
+    iconSpan.textContent = icon;
+    const textSpan = document.createElement('span');
+    textSpan.textContent = String(message ?? '');
+    pill.appendChild(iconSpan);
+    pill.appendChild(document.createTextNode(' '));
+    pill.appendChild(textSpan);
     container.appendChild(pill);
 
     setTimeout(() => {
@@ -724,23 +741,8 @@ function appendLogLine(containerId, text) {
     logs.scrollTop = logs.scrollHeight;
 }
 
-function startLogStream(containerId) {
-    lastLogId = 0;
-    if (eventSource) eventSource.close();
-    if (pollTimer) clearInterval(pollTimer);
-
-    try {
-        eventSource = new EventSource('/api/logs?last_id=0');
-        eventSource.onmessage = function(event) {
-            if (event.data && event.data !== 'heartbeat') {
-                appendLogLine(containerId, event.data);
-            }
-            if (event.lastEventId) {
-                lastLogId = parseInt(event.lastEventId) || lastLogId;
-            }
-        };
-    } catch (err) {}
-
+function startFallbackLogPolling(containerId) {
+    if (pollTimer) return;
     pollTimer = setInterval(async () => {
         try {
             const res = await fetch(`/api/logs/poll?last_id=${lastLogId}`);
@@ -748,16 +750,49 @@ function startLogStream(containerId) {
                 const data = await res.json();
                 if (data.logs && data.logs.length > 0) {
                     data.logs.forEach(entry => appendLogLine(containerId, entry.text));
+                }
+                if (typeof data.last_id === 'number') {
                     lastLogId = data.last_id;
                 }
             }
         } catch (e) {}
-    }, 800);
+    }, 1000);
+}
+
+function startLogStream(containerId) {
+    lastLogId = -1;
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+
+    if (typeof EventSource !== 'undefined') {
+        try {
+            eventSource = new EventSource('/api/logs?last_id=-1');
+            eventSource.onmessage = function(event) {
+                if (event.data && event.data !== 'heartbeat') {
+                    appendLogLine(containerId, event.data);
+                }
+                if (event.lastEventId) {
+                    lastLogId = parseInt(event.lastEventId, 10) || lastLogId;
+                }
+            };
+            eventSource.onerror = function() {
+                if (eventSource) {
+                    eventSource.close();
+                    eventSource = null;
+                }
+                startFallbackLogPolling(containerId);
+            };
+            return;
+        } catch (err) {}
+    }
+    startFallbackLogPolling(containerId);
 }
 
 function stopLogStream() {
-    if (eventSource) setTimeout(() => eventSource.close(), 3000);
-    if (pollTimer) setTimeout(() => clearInterval(pollTimer), 3500);
+    setTimeout(() => {
+        if (eventSource) { eventSource.close(); eventSource = null; }
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }, 500);
 }
 
 // --- 9. Keycloak User Management Interactive Engine (with Local Persistence & Incremental Sync) ---
@@ -1385,7 +1420,7 @@ async function openUserRolesModal(userId, username) {
                 container.appendChild(row);
             });
         } else {
-            container.innerHTML = `<div style="color: var(--danger); font-size: 12px; padding: 8px; text-align: center;">加载失败: ${(rolesRes && rolesRes.error) || '未知错误'}</div>`;
+            container.innerHTML = `<div style="color: var(--danger); font-size: 12px; padding: 8px; text-align: center;">加载失败: ${escapeHtml((rolesRes && rolesRes.error) || '未知错误')}</div>`;
         }
     } catch (e) {
         if (container) {
@@ -1557,11 +1592,15 @@ async function submitUserSites(e) {
         const checkboxes = document.querySelectorAll('.site-domain-checkbox:checked');
         const selectedDomains = Array.from(checkboxes).map(cb => cb.value);
         if (selectedDomains.length === 0) {
-            showToast('未选择任何站点，请至少勾选一个站点或开启全站授权', 'warning');
-            return;
+            if (!confirm('当前未勾选任何站点，保存后该用户将被禁止访问所有受保护站点。确认继续吗？')) {
+                return;
+            }
+            sitesParam = '__none__';
+            newAllowedSites = [];
+        } else {
+            sitesParam = selectedDomains.join(',');
+            newAllowedSites = selectedDomains;
         }
-        sitesParam = selectedDomains.join(',');
-        newAllowedSites = selectedDomains;
     }
 
     // 乐观即时更新本地缓存与 UI
@@ -2915,9 +2954,9 @@ function updateSslDetailModalHeader(status, domain, updateTime, subId) {
 
     if (actionsEl && currentDetailSslTaskId) {
         if (status === 'applying') {
-            actionsEl.innerHTML = `<button class="btn danger sm" onclick="cancelSslTaskAjax('${currentDetailSslTaskId}')" style="font-size: 11px; padding: 4px 10px;">🛑 取消申请任务</button>`;
+            actionsEl.innerHTML = `<button class="btn danger sm" onclick="cancelSslTaskAjax('${jsEscape(currentDetailSslTaskId)}')" style="font-size: 11px; padding: 4px 10px;">🛑 取消申请任务</button>`;
         } else {
-            actionsEl.innerHTML = `<button class="btn accent sm" onclick="reapplySslForDomain('${domain}')" style="font-size: 11px; padding: 4px 10px;">🔄 重新申请</button>`;
+            actionsEl.innerHTML = `<button class="btn accent sm" onclick="reapplySslForDomain('${jsEscape(domain)}')" style="font-size: 11px; padding: 4px 10px;">🔄 重新申请</button>`;
         }
     }
 }

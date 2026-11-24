@@ -405,7 +405,7 @@ prompt_input "1Panel API Key (如果不使用 API 自动建站可留空): " ONEP
 # Apple 主题安装选择
 echo ""
 echo "=== Apple 主题安装 ==="
-prompt_input "是否安装 Apple 登录主题? (y/n) [n]: " INSTALL_THEME "n"
+prompt_input "是否安装 Apple 登录主题? (y/n) [y]: " INSTALL_THEME "y"
 
 echo ""
 echo "=== 配置确认 ==="
@@ -497,22 +497,20 @@ cp -rf "$SOURCE_DIR/themes" "$INSTALL_DIR/" 2>/dev/null || true
 cp -f "$SOURCE_DIR/deploy_keycloak.sh" "$INSTALL_DIR/" 2>/dev/null || true
 echo "    ✓ 文件已复制"
 
-# 尝试还原备份的加密密钥与站点数据
-if [ -f "/tmp/keycloak_auth_manager_backup/encryption.key" ]; then
-    echo "    检测到备份的加密密钥，正在还原..."
-    cp /tmp/keycloak_auth_manager_backup/encryption.key "$INSTALL_DIR/"
+# 尝试还原备份的加密密钥与站点数据（优先持久化安全目录，兼容旧版 /tmp 备份）
+RESTORE_BACKUP_DIR=""
+if [ -d "/var/lib/keycloak-auth-manager/uninstall_backup" ]; then
+    RESTORE_BACKUP_DIR="/var/lib/keycloak-auth-manager/uninstall_backup"
+elif [ -d "/tmp/keycloak_auth_manager_backup" ]; then
+    RESTORE_BACKUP_DIR="/tmp/keycloak_auth_manager_backup"
 fi
-if [ -f "/tmp/keycloak_auth_manager_backup/secret.key" ]; then
-    echo "    检测到备份的 Session 密钥，正在还原..."
-    cp /tmp/keycloak_auth_manager_backup/secret.key "$INSTALL_DIR/"
-fi
-if [ -f "/tmp/keycloak_auth_manager_backup/data.json" ]; then
-    echo "    检测到备份的站点数据文件，正在还原..."
-    cp /tmp/keycloak_auth_manager_backup/data.json "$INSTALL_DIR/"
-fi
-if [ -f "/tmp/keycloak_auth_manager_backup/oidc_clients.json" ]; then
-    echo "    检测到备份的 OIDC 客户端元数据，正在还原..."
-    cp /tmp/keycloak_auth_manager_backup/oidc_clients.json "$INSTALL_DIR/"
+if [ -n "$RESTORE_BACKUP_DIR" ]; then
+    for bfile in encryption.key secret.key data.json oidc_clients.json; do
+        if [ -f "$RESTORE_BACKUP_DIR/$bfile" ]; then
+            echo "    检测到备份文件 $bfile，正在还原..."
+            cp "$RESTORE_BACKUP_DIR/$bfile" "$INSTALL_DIR/"
+        fi
+    done
 fi
 # 还原的敏感文件一律收紧权限为 600（防止默认 644 被本机任意用户读取）
 chmod 600 "$INSTALL_DIR/encryption.key" "$INSTALL_DIR/secret.key" "$INSTALL_DIR/data.json" "$INSTALL_DIR/oidc_clients.json" 2>/dev/null || true

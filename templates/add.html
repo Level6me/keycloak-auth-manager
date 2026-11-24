@@ -454,24 +454,8 @@ function addPageAppendLogLine(text) {
     logs.scrollTop = logs.scrollHeight;
 }
 
-function addPageStartLogStream() {
-    lastLogId = 0;
-    if (eventSource) eventSource.close();
-    if (pollTimer) clearInterval(pollTimer);
-
-    try {
-        eventSource = new EventSource('/api/logs?last_id=0');
-        eventSource.onmessage = function(event) {
-            if (event.data && event.data !== 'heartbeat') {
-                addPageAppendLogLine(event.data);
-            }
-            if (event.lastEventId) {
-                lastLogId = parseInt(event.lastEventId) || lastLogId;
-            }
-        };
-    } catch (err) {}
-
-    // 双重保障轮询
+function addPageStartFallbackPolling() {
+    if (pollTimer) return;
     pollTimer = setInterval(async () => {
         try {
             const res = await fetch(`/api/logs/poll?last_id=${lastLogId}`);
@@ -479,16 +463,49 @@ function addPageStartLogStream() {
                 const data = await res.json();
                 if (data.logs && data.logs.length > 0) {
                     data.logs.forEach(entry => addPageAppendLogLine(entry.text));
+                }
+                if (typeof data.last_id === 'number') {
                     lastLogId = data.last_id;
                 }
             }
         } catch (e) {}
-    }, 800);
+    }, 1000);
+}
+
+function addPageStartLogStream() {
+    lastLogId = -1;
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+
+    if (typeof EventSource !== 'undefined') {
+        try {
+            eventSource = new EventSource('/api/logs?last_id=-1');
+            eventSource.onmessage = function(event) {
+                if (event.data && event.data !== 'heartbeat') {
+                    addPageAppendLogLine(event.data);
+                }
+                if (event.lastEventId) {
+                    lastLogId = parseInt(event.lastEventId, 10) || lastLogId;
+                }
+            };
+            eventSource.onerror = function() {
+                if (eventSource) {
+                    eventSource.close();
+                    eventSource = null;
+                }
+                addPageStartFallbackPolling();
+            };
+            return;
+        } catch (err) {}
+    }
+    addPageStartFallbackPolling();
 }
 
 function addPageStopLogStream() {
-    if (eventSource) setTimeout(() => eventSource.close(), 3000);
-    if (pollTimer) setTimeout(() => clearInterval(pollTimer), 3500);
+    setTimeout(() => {
+        if (eventSource) { eventSource.close(); eventSource = null; }
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }, 500);
 }
 
 function getAddPageCsrfToken() {

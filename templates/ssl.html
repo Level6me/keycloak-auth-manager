@@ -28,7 +28,7 @@
                 <span id="theme-icon">🌓</span>
                 <span id="theme-label" class="pill-text">自动</span>
             </button>
-            <form action="/logout" method="post" style="margin:0;">
+            <form action="/logout" method="post" style="margin:0;" onsubmit="try{localStorage.removeItem('abit_cached_users');localStorage.removeItem('abit_users_last_synced');}catch(e){}">
                 <input type="hidden" name="_csrf_token" value="{{ session.get('csrf_token', '') }}">
                 <button type="submit" class="pill-btn" title="退出控制台登录" style="color: inherit;">
                 <span>🚪</span>
@@ -327,9 +327,6 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => openApplySslModal(domainParam), 200);
     }
 });
-</script>
-</body>
-</html>
 </script>
 </body>
 </html>

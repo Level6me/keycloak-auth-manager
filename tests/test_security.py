@@ -62,17 +62,26 @@ class SecurityRegressionTestSuite(unittest.TestCase):
         self.assertFalse(is_valid_target_host(None))
 
     def test_trusted_proxy_ip(self):
-        """验证 S6 / N2: 可信代理网段判断"""
-        self.assertTrue(_is_trusted_proxy_ip("127.0.0.1"))
-        self.assertTrue(_is_trusted_proxy_ip("::1"))
-        self.assertTrue(_is_trusted_proxy_ip("10.0.0.1"))
-        self.assertTrue(_is_trusted_proxy_ip("192.168.1.1"))
-        self.assertTrue(_is_trusted_proxy_ip("172.20.0.2"))
+        """验证 S6 / N2 / #09: 默认仅信任本地回环地址，私网地址仅在 trusted_proxies 显式配置后受信"""
+        import app as kam_app
+        from unittest.mock import patch
 
-        # 公网直连 IP（不应被当作可信反代）
-        self.assertFalse(_is_trusted_proxy_ip("8.8.8.8"))
-        self.assertFalse(_is_trusted_proxy_ip("1.1.1.1"))
-        self.assertFalse(_is_trusted_proxy_ip("43.108.18.47"))
+        with patch.object(kam_app, "TRUSTED_PROXIES", []):
+            self.assertTrue(_is_trusted_proxy_ip("127.0.0.1"))
+            self.assertTrue(_is_trusted_proxy_ip("::1"))
+            # 未显式配置时，私网和公网地址一律不受信，防止内网/容器伪造 XFF 绕过防爆破
+            self.assertFalse(_is_trusted_proxy_ip("10.0.0.1"))
+            self.assertFalse(_is_trusted_proxy_ip("192.168.1.1"))
+            self.assertFalse(_is_trusted_proxy_ip("172.20.0.2"))
+            self.assertFalse(_is_trusted_proxy_ip("8.8.8.8"))
+            self.assertFalse(_is_trusted_proxy_ip("1.1.1.1"))
+            self.assertFalse(_is_trusted_proxy_ip("43.108.18.47"))
+
+        with patch.object(kam_app, "TRUSTED_PROXIES", ["10.0.0.1", "172.20.0.0/16"]):
+            self.assertTrue(_is_trusted_proxy_ip("10.0.0.1"))
+            self.assertTrue(_is_trusted_proxy_ip("172.20.0.2"))
+            self.assertFalse(_is_trusted_proxy_ip("192.168.1.1"))
+            self.assertFalse(_is_trusted_proxy_ip("8.8.8.8"))
 
     def test_password_encryption_and_config_keys(self):
         """验证 N1: 密码加密与配置字典兼容读取"""
@@ -157,8 +166,8 @@ class SecurityRegressionTestSuite(unittest.TestCase):
         self.assertEqual(get_root_domain("example.com"), ".example.com")
 
     def test_path_b_sso_port_routing(self):
-        """验证路径 B: 纯 Passkey 站点分流至 4181，混合/密码站点分流至 4180"""
-        from app import get_domain_sso_port, GLOBAL_SSO_PORT, GLOBAL_PASSKEY_SSO_PORT
+        """验证路径 B (#07): 纯 Passkey 站点分流至 4181，纯密码站点物理隔离至 4182，混合站点分流至 4180"""
+        from app import get_domain_sso_port, GLOBAL_SSO_PORT, GLOBAL_PASSKEY_SSO_PORT, GLOBAL_PASSWORD_SSO_PORT
 
         # 纯 Passkey 站点 (仅 Passkey，无密码)
         pure_passkey_site = {"allow_passkey": True, "allow_password": False}
@@ -170,10 +179,10 @@ class SecurityRegressionTestSuite(unittest.TestCase):
         self.assertEqual(get_domain_sso_port(hybrid_site), GLOBAL_SSO_PORT)
         self.assertEqual(get_domain_sso_port(hybrid_site), 4180)
 
-        # 纯密码站点 (仅密码)
+        # 纯密码站点 (仅密码，独立物理隔离至 4182 password-only-browser 流)
         password_only_site = {"allow_passkey": False, "allow_password": True}
-        self.assertEqual(get_domain_sso_port(password_only_site), GLOBAL_SSO_PORT)
-        self.assertEqual(get_domain_sso_port(password_only_site), 4180)
+        self.assertEqual(get_domain_sso_port(password_only_site), GLOBAL_PASSWORD_SSO_PORT)
+        self.assertEqual(get_domain_sso_port(password_only_site), 4182)
 
         # 默认缺省值
         default_site = {}
@@ -247,6 +256,7 @@ class SecurityRegressionTestSuite(unittest.TestCase):
 
     def test_ensure_global_sso_pure_passkey_routing_and_pagination(self):
         """验证新建纯 Passkey 站点正确分流到 global-sso-passkey 且 Keycloak 分页不截断"""
+        import tempfile
         import app as kam_app
         from unittest.mock import patch
 
@@ -256,23 +266,26 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             recorded_calls.append((client_id, list(target_domains), extra_domain))
             return True, "", "dummy-secret"
 
-        with patch.object(kam_app, "setup_keycloak_adaptive_sso_flow", return_value={"hybrid": "f1", "passkey_only": "f2"}), \
-             patch.object(kam_app, "load_data", return_value={}), \
-             patch.object(kam_app, "_ensure_specific_sso_client", side_effect=fake_ensure_client), \
-             patch.object(kam_app, "_ensure_single_sso_container", return_value=(True, "")), \
-             patch.object(kam_app, "get_all_cookie_and_whitelist_domains", return_value=(".example.com", "*.example.com")):
-            ok, err = kam_app.ensure_global_sso_container(
-                extra_domain="pk.example.com",
-                extra_ssl_enabled=True,
-                extra_allow_passkey=True,
-                extra_allow_password=False
-            )
-            self.assertTrue(ok, err)
-            by_cid = {cid: (domains, extra) for cid, domains, extra in recorded_calls}
-            self.assertNotIn("pk.example.com", by_cid[kam_app.GLOBAL_SSO_CLIENT_ID][0])
-            self.assertIsNone(by_cid[kam_app.GLOBAL_SSO_CLIENT_ID][1])
-            self.assertIn("pk.example.com", by_cid[kam_app.GLOBAL_PASSKEY_SSO_CLIENT_ID][0])
-            self.assertEqual(by_cid[kam_app.GLOBAL_PASSKEY_SSO_CLIENT_ID][1], "pk.example.com")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = os.path.join(tmpdir, "config.json")
+            with patch.object(kam_app, "CONFIG_FILE", tmp_cfg), \
+                 patch.object(kam_app, "setup_keycloak_adaptive_sso_flow", return_value={"hybrid": "f1", "passkey_only": "f2"}), \
+                 patch.object(kam_app, "load_data", return_value={}), \
+                 patch.object(kam_app, "_ensure_specific_sso_client", side_effect=fake_ensure_client), \
+                 patch.object(kam_app, "_ensure_single_sso_container", return_value=(True, "")), \
+                 patch.object(kam_app, "get_all_cookie_and_whitelist_domains", return_value=(".example.com", "*.example.com")):
+                ok, err = kam_app.ensure_global_sso_container(
+                    extra_domain="pk.example.com",
+                    extra_ssl_enabled=True,
+                    extra_allow_passkey=True,
+                    extra_allow_password=False
+                )
+                self.assertTrue(ok, err)
+                by_cid = {cid: (domains, extra) for cid, domains, extra in recorded_calls}
+                self.assertNotIn("pk.example.com", by_cid[kam_app.GLOBAL_SSO_CLIENT_ID][0])
+                self.assertIsNone(by_cid[kam_app.GLOBAL_SSO_CLIENT_ID][1])
+                self.assertIn("pk.example.com", by_cid[kam_app.GLOBAL_PASSKEY_SSO_CLIENT_ID][0])
+                self.assertEqual(by_cid[kam_app.GLOBAL_PASSKEY_SSO_CLIENT_ID][1], "pk.example.com")
 
         # 验证分页拉取超过 100 名用户时不被截断
         users_page_1 = [{"username": f"u{i}", "enabled": True, "attributes": {"allowed_sites": ["*"]}} for i in range(200)]
@@ -582,6 +595,257 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 self.assertTrue(clients_list[0]["is_system"])
                 old_item = next(c for c in clients_list if c["client_id"] == "old_app")
                 self.assertEqual(old_item["auth_method"], "password_only")
+
+    def test_audit_fixes_cookie_isolation_nginx_guard_and_sites_revoke(self):
+        """验证全方位审计修复：4180/4181 Cookie隔离、Set-Cookie回传与$real_proto、Keycloak故障拒写空403、空站点撤销权限及反斜杠重定向防护"""
+        import tempfile
+        import app as kam_app
+        from unittest.mock import patch
+
+        # 1. 验证反斜杠与双斜杠 Open Redirect 拦截 & 单标签域名拦截
+        self.assertEqual(kam_app._safe_redirect_url("/\\evil.com"), "/")
+        self.assertEqual(kam_app._safe_redirect_url("//evil.com"), "/")
+        self.assertEqual(kam_app._safe_redirect_url("/#users"), "/#users")
+        self.assertFalse(kam_app.is_valid_domain("intranet"))
+        self.assertTrue(kam_app.is_valid_target_host("gitea-backend"))
+
+        # 2. 验证 4180 / 4181 / 4182 三路容器使用独立 Cookie 名称且通过 --env-file 下发
+        captured_envs = {}
+
+        def fake_run_cmd(args, input_text=None):
+            if len(args) >= 3 and args[0] == "docker" and args[1] == "run":
+                ef_idx = args.index("--env-file") + 1
+                with open(args[ef_idx], "r", encoding="utf-8") as ef:
+                    captured_envs[args[args.index("--name") + 1]] = ef.read()
+                return 0, "cid", ""
+            return 1, "", ""
+
+        with patch.object(kam_app, "run_cmd_args", side_effect=fake_run_cmd), \
+             patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
+             patch("socket.create_connection"):
+            ok4180, _ = kam_app._ensure_single_sso_container(
+                kam_app.GLOBAL_SSO_CONTAINER, kam_app.GLOBAL_SSO_CLIENT_ID, "s1", 4180, "csec", ".example.com", "*.example.com", True
+            )
+            ok4181, _ = kam_app._ensure_single_sso_container(
+                kam_app.GLOBAL_PASSKEY_SSO_CONTAINER, kam_app.GLOBAL_PASSKEY_SSO_CLIENT_ID, "s2", 4181, "csec", ".example.com", "*.example.com", True
+            )
+            ok4182, _ = kam_app._ensure_single_sso_container(
+                kam_app.GLOBAL_PASSWORD_SSO_CONTAINER, kam_app.GLOBAL_PASSWORD_SSO_CLIENT_ID, "s3", 4182, "csec", ".example.com", "*.example.com", True
+            )
+            self.assertTrue(ok4180)
+            self.assertTrue(ok4181)
+            self.assertTrue(ok4182)
+            self.assertIn("OAUTH2_PROXY_COOKIE_NAME=_auth_sso\n", captured_envs[kam_app.GLOBAL_SSO_CONTAINER])
+            self.assertIn("OAUTH2_PROXY_COOKIE_NAME=_auth_sso_pk\n", captured_envs[kam_app.GLOBAL_PASSKEY_SSO_CONTAINER])
+            self.assertIn("OAUTH2_PROXY_COOKIE_NAME=_auth_sso_pw\n", captured_envs[kam_app.GLOBAL_PASSWORD_SSO_CONTAINER])
+            self.assertIn("OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST=false", captured_envs[kam_app.GLOBAL_SSO_CONTAINER])
+            self.assertIn("OAUTH2_PROXY_PASS_ACCESS_TOKEN=false", captured_envs[kam_app.GLOBAL_SSO_CONTAINER])
+
+        # 3. 验证 Keycloak API 故障时 update_nginx_config 绝不把空 allowed={} 写入 root.conf
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf_file = os.path.join(tmpdir, "root.conf")
+            with open(conf_file, "w", encoding="utf-8") as f:
+                f.write("# existing working config")
+            with patch.object(kam_app, "get_proxy_conf_path", return_value=conf_file), \
+                 patch.object(kam_app, "load_data", return_value={"app.example.com": {}}), \
+                 patch.object(kam_app, "_fetch_all_keycloak_items", return_value=(None, 500, "timeout")):
+                res_conf = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
+                self.assertIsNone(res_conf)
+                with open(conf_file, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "# existing working config")
+
+            # 正常返回含 + 号用户名时，无损写入 Lua 且包含多片 Set-Cookie 回传、子资源拦截与 email 兜底
+            with patch.object(kam_app, "get_proxy_conf_path", return_value=conf_file), \
+                 patch.object(kam_app, "load_data", return_value={"app.example.com": {}}), \
+                 patch.object(kam_app, "get_allowed_users_for_domain", return_value=(False, ["alice+ops@example.com"])), \
+                 patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
+                 patch.object(kam_app, "reload_openresty", return_value=True):
+                good_conf = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
+                self.assertIn('["alice+ops@example.com"] = true', good_conf)
+                self.assertIn("auth_request_set $auth_cookie $upstream_http_set_cookie;", good_conf)
+                self.assertIn("auth_request_set $auth_cookies_b64 $upstream_http_x_auth_set_cookies;", good_conf)
+                self.assertIn("X-Auth-Set-Cookies", good_conf)
+                self.assertIn("header_filter_by_lua_block", good_conf)
+                self.assertIn("is_subresource", good_conf)
+                self.assertIn("ngx.var.email", good_conf)
+                self.assertIn("$real_proto", good_conf)
+
+        # 4. 验证 api_users_update_sites 传空或 __none__ 时撤销全部站点权限，且响应头为 application/json
+        saved_user_payloads = []
+
+        def fake_sites_kc(endpoint, method="GET", json_data=None, params=None):
+            if endpoint == "users/u-1" and method == "GET":
+                return {"id": "u-1", "username": "guest", "attributes": {"allowed_sites": ["*"]}}, 200, ""
+            if endpoint == "users/u-1" and method == "PUT":
+                saved_user_payloads.append(json_data)
+                return {}, 204, ""
+            return {}, 200, ""
+
+        client = kam_app.app.test_client()
+        with patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+             patch.object(kam_app, "call_keycloak_api", side_effect=fake_sites_kc), \
+             patch.object(kam_app, "ensure_keycloak_user_profile_allowed_sites"), \
+             patch.object(kam_app, "sync_all_sites_permissions", return_value=True):
+            with client.session_transaction() as sess:
+                sess["logged_in"] = True
+                sess["user"] = kam_app.ADMIN_USERNAME
+                sess["csrf_token"] = "tok"
+            res_revoke = client.post("/api/users/u-1/sites", data={"sites": "", "_csrf_token": "tok"})
+            self.assertEqual(res_revoke.status_code, 200)
+            self.assertIn("application/json", res_revoke.content_type)
+            body_rev = json.loads(res_revoke.get_data(as_text=True))
+            self.assertTrue(body_rev["success"])
+            self.assertEqual(body_rev["allowed_sites"], [])
+            self.assertEqual(saved_user_payloads[-1]["attributes"]["allowed_sites"], ["__none__"])
+
+            # 验证 __none__ 在 get_allowed_users_for_domain 中严格拒绝访问
+            all_ok, allowed_u = kam_app.get_allowed_users_for_domain(
+                "app.example.com",
+                users_data=[{"username": "guest", "enabled": True, "attributes": {"allowed_sites": ["__none__"]}}],
+                admin_role_users=set()
+            )
+            self.assertFalse(all_ok)
+            self.assertNotIn("guest", allowed_u)
+
+        # 5. 验证损坏的 data.json 不会被 save_data({}) 覆盖抹空
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            tf.write("{corrupted_json_content")
+            bad_data_path = tf.name
+        orig_data_file = kam_app.DATA_FILE
+        try:
+            kam_app.DATA_FILE = bad_data_path
+            with self.assertRaises(RuntimeError):
+                kam_app.save_data({})
+        finally:
+            kam_app.DATA_FILE = orig_data_file
+            for p in (bad_data_path,):
+                if os.path.exists(p):
+                    os.remove(p)
+            import glob as _glob
+            for bp in _glob.glob(bad_data_path + ".corrupt.*.bak"):
+                os.remove(bp)
+
+    def test_audit_gap_closures_pw_pool_ssl_sync_kcadm_singleflight_and_oidc_atomic(self):
+        """验证剩余 9 项缺口全闭环：纯密码 4182 后端流隔离、SSL 导入落盘重载、kcadm stdin 传密、用户批量角色反查、OIDC 原子并发写"""
+        import tempfile
+        import threading
+        import app as kam_app
+        from unittest.mock import patch
+
+        # 1. #07 验证存在纯密码站点时，ensure_global_sso_container 同步 global-sso-password(password_only流) 并启动 4182
+        client_calls = []
+        container_calls = []
+
+        def fake_ensure_client(client_id, flow_id, secret_cfg_key, target_domains, extra_domain=None, extra_ssl_enabled=None):
+            client_calls.append((client_id, flow_id, list(target_domains), extra_domain))
+            return True, "", f"sec-{client_id}"
+
+        def fake_ensure_container(container_name, client_id, client_secret, port, *args, **kwargs):
+            container_calls.append((container_name, client_id, port))
+            return True, ""
+
+        with tempfile.TemporaryDirectory() as tmpdir_cfg:
+            tmp_cfg = os.path.join(tmpdir_cfg, "config.json")
+            with patch.object(kam_app, "CONFIG_FILE", tmp_cfg), \
+                 patch.object(kam_app, "setup_keycloak_adaptive_sso_flow", return_value={"hybrid": "fh", "passkey_only": "fpk", "password_only": "fpw"}), \
+                 patch.object(kam_app, "load_data", return_value={"pw.example.com": {"allow_passkey": False, "allow_password": True, "ssl_enabled": True}}), \
+                 patch.object(kam_app, "_ensure_specific_sso_client", side_effect=fake_ensure_client), \
+                 patch.object(kam_app, "_ensure_single_sso_container", side_effect=fake_ensure_container), \
+                 patch.object(kam_app, "get_all_cookie_and_whitelist_domains", return_value=(".example.com", "*.example.com")):
+                ok, err = kam_app.ensure_global_sso_container()
+                self.assertTrue(ok, err)
+                pw_client_call = next(c for c in client_calls if c[0] == kam_app.GLOBAL_PASSWORD_SSO_CLIENT_ID)
+                self.assertEqual(pw_client_call[1], "fpw")
+                self.assertIn("pw.example.com", pw_client_call[2])
+                self.assertIn((kam_app.GLOBAL_PASSWORD_SSO_CONTAINER, kam_app.GLOBAL_PASSWORD_SSO_CLIENT_ID, 4182), container_calls)
+
+        # 2. #14 验证 _sync_imported_certs_to_openresty 通配符匹配写入 fullchain.pem/privkey.pem 并触发 reload_openresty
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proxy_dir = os.path.join(tmpdir, "app.example.com", "proxy")
+            os.makedirs(proxy_dir, exist_ok=True)
+            proxy_conf = os.path.join(proxy_dir, "root.conf")
+            with patch.object(kam_app, "load_data", return_value={"app.example.com": {"ssl_enabled": True, "ssl_id": 9}}), \
+                 patch.object(kam_app, "get_proxy_conf_path", return_value=proxy_conf), \
+                 patch.object(kam_app, "reload_openresty", return_value=True) as mock_reload:
+                updated = kam_app._sync_imported_certs_to_openresty([{
+                    "ssl_id": 99,
+                    "patterns": ["*.example.com"],
+                    "pem": "CERT_PEM_DATA",
+                    "private_key": "PRIV_KEY_DATA"
+                }])
+                self.assertEqual(updated, ["app.example.com"])
+                mock_reload.assert_called_once()
+                ssl_dir = os.path.join(tmpdir, "app.example.com", "ssl")
+                with open(os.path.join(ssl_dir, "fullchain.pem"), "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "CERT_PEM_DATA")
+                with open(os.path.join(ssl_dir, "privkey.pem"), "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "PRIV_KEY_DATA")
+
+        # 3. #19 验证 _kcadm_login 不在命令行参数中暴露 --password 或明文密码，改由 stdin 传递
+        recorded_cmd = {}
+        def fake_kcadm_run(args, input_text=None):
+            recorded_cmd["args"] = list(args)
+            recorded_cmd["input_text"] = input_text
+            return 0, "", ""
+
+        with patch.object(kam_app, "run_cmd_args", side_effect=fake_kcadm_run):
+            kam_app._kcadm_login("kcadmin", "TopSecret#99")
+            self.assertNotIn("--password", recorded_cmd["args"])
+            self.assertNotIn("TopSecret#99", " ".join(recorded_cmd["args"]))
+            self.assertEqual(recorded_cmd["input_text"], "TopSecret#99\n")
+
+        # 4. #18 验证 /api/users 在 >5 用户时使用批量角色反查消除 N+1 单用户 role-mappings 请求
+        sample_users = [{"id": f"u{i}", "username": f"user{i}", "email": f"u{i}@a.com", "enabled": True, "attributes": {}} for i in range(8)]
+        role_mapping_calls = []
+
+        def fake_kc_bulk(endpoint, method="GET", json_data=None, params=None):
+            if endpoint == "users":
+                return sample_users, 200, ""
+            if endpoint == "roles":
+                return [{"name": "admin"}, {"name": "viewer"}], 200, ""
+            if endpoint == "roles/admin/users":
+                return [{"id": "u0"}], 200, ""
+            if endpoint == "roles/viewer/users":
+                return [{"id": "u1"}], 200, ""
+            if endpoint.endswith("/credentials"):
+                return [{"type": "password"}], 200, ""
+            if endpoint.endswith("/role-mappings/realm"):
+                role_mapping_calls.append(endpoint)
+                return [], 200, ""
+            return [], 200, ""
+
+        kam_app.invalidate_users_cache()
+        client = kam_app.app.test_client()
+        with patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+             patch.object(kam_app, "call_keycloak_api", side_effect=fake_kc_bulk), \
+             patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("super", "pw", "https://auth.example.com")):
+            with client.session_transaction() as sess:
+                sess["logged_in"] = True
+                sess["user"] = kam_app.ADMIN_USERNAME
+                sess["csrf_token"] = "tok"
+            res_u = client.get("/api/users?force=true")
+            self.assertEqual(res_u.status_code, 200)
+            self.assertIn("application/json", res_u.content_type)
+            u_body = json.loads(res_u.get_data(as_text=True))
+            self.assertTrue(u_body["success"])
+            self.assertEqual(len(role_mapping_calls), 0)
+            u0 = next(x for x in u_body["users"] if x["id"] == "u0")
+            self.assertTrue(u0["is_admin"])
+            self.assertIn("admin", u0["roles"])
+
+        # 5. #20 验证 _update_oidc_clients_atomic 多线程并发写入不丢更新
+        with tempfile.TemporaryDirectory() as tmpdir:
+            oidc_file = os.path.join(tmpdir, "oidc_clients.json")
+            with patch.object(kam_app, "OIDC_CLIENTS_FILE", oidc_file):
+                def _worker(idx):
+                    kam_app._update_oidc_clients_atomic(lambda m: m.__setitem__(f"client_{idx}", {"name": f"App {idx}"}))
+                threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                final_meta = kam_app.load_oidc_clients()
+                self.assertEqual(len(final_meta), 12)
 
 if __name__ == '__main__':
     unittest.main()

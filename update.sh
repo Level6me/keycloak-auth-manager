@@ -43,8 +43,12 @@ chmod 700 "$BACKUP_DIR" 2>/dev/null || true
 [ -f "$INSTALL_DIR/data.json" ] && cp "$INSTALL_DIR/data.json" "$BACKUP_DIR/"
 [ -f "$INSTALL_DIR/encryption.key" ] && cp "$INSTALL_DIR/encryption.key" "$BACKUP_DIR/"
 [ -f "$INSTALL_DIR/secret.key" ] && cp "$INSTALL_DIR/secret.key" "$BACKUP_DIR/"
+[ -f "$INSTALL_DIR/oidc_clients.json" ] && cp "$INSTALL_DIR/oidc_clients.json" "$BACKUP_DIR/"
 [ -d "$INSTALL_DIR/logs" ] && cp -r "$INSTALL_DIR/logs" "$BACKUP_DIR/" 2>/dev/null || true
 [ -d "$INSTALL_DIR/custom_ssl" ] && cp -r "$INSTALL_DIR/custom_ssl" "$BACKUP_DIR/" 2>/dev/null || true
+chmod 600 "$BACKUP_DIR"/*.json "$BACKUP_DIR"/*.key 2>/dev/null || true
+# 仅保留最近 5 份更新快照，防止历史敏感备份无限堆积
+ls -1dt /var/lib/keycloak-auth-manager/update_backup_* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
 
 echo "    ✓ 关键数据已安全备份至: $BACKUP_DIR"
 

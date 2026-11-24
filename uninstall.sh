@@ -5,7 +5,7 @@ set -e
 
 SERVICE_NAME="keycloak-auth-manager"
 INSTALL_DIR="/opt/keycloak-auth-manager"
-BACKUP_DIR="/tmp/keycloak_auth_manager_backup"
+BACKUP_DIR="/var/lib/keycloak-auth-manager/uninstall_backup"
 
 echo "=== 卸载 Keycloak Auth Manager ==="
 
@@ -32,22 +32,27 @@ prompt_input() {
     else
         user_val=""
     fi
-    eval "$var_name=\"${user_val:-$default_val}\""
+    printf -v "$var_name" '%s' "${user_val:-$default_val}"
 }
 
 # 删除安装目录（保留配置与密钥）
 echo "删除安装目录..."
 prompt_input "是否保留配置、站点与 OIDC 元数据及密钥? (y/n) [y]: " keep_config "y"
 if [ "$keep_config" = "y" ]; then
-    rm -rf $BACKUP_DIR
-    mkdir -p $BACKUP_DIR
-    [ -f "$INSTALL_DIR/data.json" ] && cp $INSTALL_DIR/data.json $BACKUP_DIR/
-    [ -f "$INSTALL_DIR/config.json" ] && cp $INSTALL_DIR/config.json $BACKUP_DIR/
-    [ -f "$INSTALL_DIR/encryption.key" ] && cp $INSTALL_DIR/encryption.key $BACKUP_DIR/
-    [ -f "$INSTALL_DIR/secret.key" ] && cp $INSTALL_DIR/secret.key $BACKUP_DIR/
-    [ -f "$INSTALL_DIR/oidc_clients.json" ] && cp $INSTALL_DIR/oidc_clients.json $BACKUP_DIR/
+    (
+        umask 077
+        rm -rf "$BACKUP_DIR"
+        mkdir -p "$BACKUP_DIR"
+        chmod 700 "$BACKUP_DIR"
+        [ -f "$INSTALL_DIR/data.json" ] && cp "$INSTALL_DIR/data.json" "$BACKUP_DIR/"
+        [ -f "$INSTALL_DIR/config.json" ] && cp "$INSTALL_DIR/config.json" "$BACKUP_DIR/"
+        [ -f "$INSTALL_DIR/encryption.key" ] && cp "$INSTALL_DIR/encryption.key" "$BACKUP_DIR/"
+        [ -f "$INSTALL_DIR/secret.key" ] && cp "$INSTALL_DIR/secret.key" "$BACKUP_DIR/"
+        [ -f "$INSTALL_DIR/oidc_clients.json" ] && cp "$INSTALL_DIR/oidc_clients.json" "$BACKUP_DIR/"
+        chmod 600 "$BACKUP_DIR"/* 2>/dev/null || true
+    )
 fi
-rm -rf $INSTALL_DIR
+rm -rf "$INSTALL_DIR"
 
 echo ""
 echo "=== 卸载完成 ==="

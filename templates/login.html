@@ -117,6 +117,7 @@
         {% endwith %}
 
         <form action="/login{% if request.args.get('next') %}?next={{ request.args.get('next')|urlencode }}{% endif %}" method="post">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token or session.get('csrf_token', '') }}">
             <div class="form-group" style="margin-bottom: 16px;">
                 <label class="form-label" style="font-size: 13px;">管理员账号</label>
                 <input type="text" class="input-box" name="username" value="{{ username or 'admin' }}" placeholder="admin" required autofocus autocomplete="username" style="font-size: 14px; padding: 11px 14px;">
@@ -135,17 +136,27 @@
 </div>
 
 <script>
-    function cycleTheme() {
-        const root = document.documentElement;
-        const cur = root.getAttribute('data-theme') || 'auto';
-        let next = 'auto';
-        if (cur === 'auto') next = 'light';
-        else if (cur === 'light') next = 'dark';
-        else if (cur === 'dark') next = 'auto';
+    let loginThemeMode = localStorage.getItem('abit_theme') || localStorage.getItem('abit-theme-pref') || 'auto';
 
-        root.setAttribute('data-theme', next);
-        localStorage.setItem('abit-theme-pref', next);
-        updateThemeUI(next);
+    function applyLoginTheme(mode) {
+        loginThemeMode = mode;
+        localStorage.setItem('abit_theme', mode);
+        localStorage.setItem('abit-theme-pref', mode);
+        if (mode === 'auto') {
+            const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            document.documentElement.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
+        } else {
+            document.documentElement.setAttribute('data-theme', mode);
+        }
+        updateThemeUI(mode);
+    }
+
+    function cycleTheme() {
+        let next = 'auto';
+        if (loginThemeMode === 'auto') next = 'light';
+        else if (loginThemeMode === 'light') next = 'dark';
+        else next = 'auto';
+        applyLoginTheme(next);
     }
 
     function updateThemeUI(theme) {
@@ -158,9 +169,7 @@
     }
 
     (function() {
-        const saved = localStorage.getItem('abit-theme-pref') || 'auto';
-        document.documentElement.setAttribute('data-theme', saved);
-        updateThemeUI(saved);
+        applyLoginTheme(loginThemeMode);
     })();
 </script>
 

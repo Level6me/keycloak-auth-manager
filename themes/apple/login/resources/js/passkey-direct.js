@@ -19,13 +19,17 @@
 
     function getTargetDomain() {
         const urlParams = new URLSearchParams(window.location.search);
+        const tabId = urlParams.get("tab_id") || "";
+        const kcHost = window.location.hostname.toLowerCase();
         let redirectUri = urlParams.get("redirect_uri") || "";
         
         if (!redirectUri) {
             const clientData = urlParams.get("client_data") || "";
             if (clientData) {
                 try {
-                    const decoded = JSON.parse(atob(clientData));
+                    let b64 = clientData.replace(/-/g, "+").replace(/_/g, "/");
+                    while (b64.length % 4) b64 += "=";
+                    const decoded = JSON.parse(atob(b64));
                     redirectUri = decoded.ru || "";
                 } catch (e) {}
             }
@@ -41,16 +45,33 @@
             }
         }
         
+        let resolvedHost = "";
         if (redirectUri) {
             try {
                 const u = new URL(redirectUri);
-                return u.hostname.toLowerCase();
+                resolvedHost = u.hostname.toLowerCase();
             } catch (e) {
                 const match = redirectUri.match(/https?:\/\/([^\/:]+)/i);
-                if (match) return match[1].toLowerCase();
+                if (match) resolvedHost = match[1].toLowerCase();
             }
         }
-        return window.location.hostname.toLowerCase();
+
+        if (resolvedHost && resolvedHost !== kcHost) {
+            try {
+                if (tabId) sessionStorage.setItem("kam_target_domain_" + tabId, resolvedHost);
+                sessionStorage.setItem("kam_target_domain_last", resolvedHost);
+            } catch (e) {}
+            return resolvedHost;
+        }
+
+        try {
+            const cachedByTab = tabId ? sessionStorage.getItem("kam_target_domain_" + tabId) : "";
+            if (cachedByTab) return cachedByTab;
+            const cachedLast = sessionStorage.getItem("kam_target_domain_last") || "";
+            if (cachedLast) return cachedLast;
+        } catch (e) {}
+
+        return resolvedHost || kcHost;
     }
 
     async function fetchSitePolicy() {
@@ -151,6 +172,7 @@
                         const actionUrl = tryAnotherForm.action;
                         const res1 = await fetch(actionUrl, {
                             method: "POST",
+                            credentials: "same-origin",
                             headers: { "Content-Type": "application/x-www-form-urlencoded" },
                             body: new URLSearchParams({ "tryAnotherWay": "on" })
                         });
@@ -255,6 +277,7 @@
 
                     const res2 = await fetch(action2, {
                         method: "POST",
+                        credentials: "same-origin",
                         headers: { "Content-Type": "application/x-www-form-urlencoded" },
                         body: new URLSearchParams({ "authenticationExecution": passkeyExecId })
                     });
