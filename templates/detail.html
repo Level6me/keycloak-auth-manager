@@ -483,6 +483,10 @@ async function loadDetailSslCerts() {
     try {
         const res = await fetch('/api/ssl/certificates');
         const data = await res.json();
+        if (!res.ok || data.success === false) {
+            select.innerHTML = `<option value="0">加载失败: ${escapeHtml(data.error || '1Panel API 不可用')}</option>`;
+            return;
+        }
         const certs = data.certificates || [];
         
         let html = '<option value="0">【未指定 / 自动匹配】</option>';

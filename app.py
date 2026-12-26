@@ -854,7 +854,10 @@ def clear_logs():
     with logs_lock:
         log_history.clear()
 
+_ONEPANEL_API_VERSION_PREF = None  # 缓存已验证可用的 1Panel API 前缀 ("/api/v1/" 或 "/api/v2/")
+
 def call_1panel_api(endpoint, method="POST", payload=None):
+    global _ONEPANEL_API_VERSION_PREF
     if not ONEPANEL_API_KEY:
         log("警告: 未配置 1Panel API Key，跳过 API 调用")
         return None
@@ -878,12 +881,14 @@ def call_1panel_api(endpoint, method="POST", payload=None):
         "Content-Type": "application/json"
     }
 
-    # 优先使用 1Panel v1 端点，如遇 404 或安全入口 HTML 拦截则自动降级/切换
-    endpoints_to_try = [endpoint]
-    if endpoint.startswith("/api/v2/"):
-        endpoints_to_try.insert(0, endpoint.replace("/api/v2/", "/api/v1/"))
-    elif endpoint.startswith("/api/v1/"):
-        endpoints_to_try.append(endpoint.replace("/api/v1/", "/api/v2/"))
+    # 按已缓存的 1Panel 版本优先请求；未探测时先 v1 再 v2，遇 404 或安全入口 HTML 自动切换
+    if endpoint.startswith("/api/v1/") or endpoint.startswith("/api/v2/"):
+        suffix = endpoint[len("/api/v1/"):]
+        primary_prefix = _ONEPANEL_API_VERSION_PREF or "/api/v1/"
+        fallback_prefix = "/api/v2/" if primary_prefix == "/api/v1/" else "/api/v1/"
+        endpoints_to_try = [primary_prefix + suffix, fallback_prefix + suffix]
+    else:
+        endpoints_to_try = [endpoint]
 
     for ep in endpoints_to_try:
         url = f"http://127.0.0.1:{ONEPANEL_PORT}{ep}"
@@ -897,7 +902,12 @@ def call_1panel_api(endpoint, method="POST", payload=None):
                 continue
             if res.status_code == 404:
                 continue
-            return res.json()
+            parsed = res.json()
+            if ep.startswith("/api/v2/"):
+                _ONEPANEL_API_VERSION_PREF = "/api/v2/"
+            elif ep.startswith("/api/v1/"):
+                _ONEPANEL_API_VERSION_PREF = "/api/v1/"
+            return parsed
         except Exception as e:
             if ep == endpoints_to_try[-1]:
                 log(f"1Panel API 错误 ({ep}): {e}")
@@ -3440,8 +3450,7 @@ def api_logs():
     res = Response(stream_with_context(gen(client_last_id)), mimetype='text/event-stream')
     res.headers['Cache-Control'] = 'no-cache, no-transform'
     res.headers['X-Accel-Buffering'] = 'no'
-    res.headers['Connection'] = 'keep-alive'
-    res.headers['Content-Type'] = 'text/event-stream'
+    # 注意: 不设置 hop-by-hop 响应头 Connection，避免 Waitress 触发 PEP 3333 AssertionError
     return res
 
 @app.route('/api/logs/poll')
@@ -3634,42 +3643,52 @@ def api_apply_ssl():
 def api_ssl_certificates():
     """获取 1Panel 所有已申请和申请中的 SSL 证书列表，并融合当前活跃任务"""
     certs = []
+    fetch_error = None
     try:
-        search_res = call_1panel_api("/api/v1/websites/ssl/search", "POST", {"page": 1, "pageSize": 100, "orderBy": "created_at", "order": "null"})
-        if search_res and search_res.get("code") == 200 and search_res.get("data") and search_res["data"].get("items"):
-            for item in search_res["data"]["items"]:
-                # 关联的反代站点域名
-                bound_websites = []
-                if item.get("websites"):
-                    bound_websites = [w.get("primaryDomain") or w.get("alias") for w in item["websites"] if w]
+        if not ONEPANEL_API_KEY:
+            fetch_error = "未配置 1Panel API Key，无法读取证书列表"
+        else:
+            search_res = call_1panel_api("/api/v1/websites/ssl/search", "POST", {"page": 1, "pageSize": 100, "orderBy": "created_at", "order": "null"})
+            if not isinstance(search_res, dict):
+                fetch_error = "1Panel API 请求超时或无响应，请检查 1panel-agent 服务状态"
+            elif search_res.get("code") != 200:
+                fetch_error = f"1Panel API 返回异常 ({search_res.get('code')}): {search_res.get('message') or '未知错误'}"
+            else:
+                items = (search_res.get("data") or {}).get("items") or []
+                for item in items:
+                    # 关联的反代站点域名
+                    bound_websites = []
+                    if item.get("websites"):
+                        bound_websites = [w.get("primaryDomain") or w.get("alias") for w in item["websites"] if w]
 
-                acme_name = ""
-                if item.get("acmeAccount"):
-                    acme_name = item["acmeAccount"].get("email") or item["acmeAccount"].get("type", "")
+                    acme_name = ""
+                    if item.get("acmeAccount"):
+                        acme_name = item["acmeAccount"].get("email") or item["acmeAccount"].get("type", "")
 
-                dns_name = ""
-                if item.get("dnsAccount"):
-                    dns_name = item["dnsAccount"].get("name") or item["dnsAccount"].get("type", "")
+                    dns_name = ""
+                    if item.get("dnsAccount"):
+                        dns_name = item["dnsAccount"].get("name") or item["dnsAccount"].get("type", "")
 
-                certs.append({
-                    "id": item.get("id"),
-                    "primary_domain": item.get("primaryDomain", ""),
-                    "domains": item.get("domains", ""),
-                    "provider": item.get("provider", ""),
-                    "organization": item.get("organization", "Let's Encrypt"),
-                    "status": str(item.get("status", "")).lower(),
-                    "message": item.get("message", ""),
-                    "start_date": item.get("startDate", ""),
-                    "expire_date": item.get("expireDate", ""),
-                    "auto_renew": bool(item.get("autoRenew")),
-                    "key_type": item.get("keyType", "2048"),
-                    "acme_account": acme_name,
-                    "dns_account": dns_name,
-                    "websites": bound_websites,
-                    "log_path": item.get("logPath", ""),
-                })
+                    certs.append({
+                        "id": item.get("id"),
+                        "primary_domain": item.get("primaryDomain", ""),
+                        "domains": item.get("domains", ""),
+                        "provider": item.get("provider", ""),
+                        "organization": item.get("organization", "Let's Encrypt"),
+                        "status": str(item.get("status", "")).lower(),
+                        "message": item.get("message", ""),
+                        "start_date": item.get("startDate", ""),
+                        "expire_date": item.get("expireDate", ""),
+                        "auto_renew": bool(item.get("autoRenew")),
+                        "key_type": item.get("keyType", "2048"),
+                        "acme_account": acme_name,
+                        "dns_account": dns_name,
+                        "websites": bound_websites,
+                        "log_path": item.get("logPath", ""),
+                    })
     except Exception as e:
-        log(f"获取 1Panel SSL 列表异常: {str(e)}")
+        fetch_error = f"获取 1Panel SSL 列表异常: {str(e)}"
+        log(fetch_error)
 
     # 融合当前内存中的后台活跃任务，自动清理已在 1Panel 中就绪完成的任务
     ready_ids = {c['id'] for c in certs if c.get('status') in ['ready', 'success', 'issued']}
@@ -3691,6 +3710,14 @@ def api_ssl_certificates():
                 continue
 
             active_tasks.append(t)
+
+    if fetch_error:
+        return jsonify({
+            "success": False,
+            "error": fetch_error,
+            "certificates": [],
+            "active_tasks": active_tasks
+        })
 
     return jsonify({
         "success": True,

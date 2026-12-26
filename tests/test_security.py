@@ -251,7 +251,11 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             self.assertEqual(res_login_bad.status_code, 200)
             self.assertIn("用户名或密码错误", res_login_bad.get_data(as_text=True))
 
-            res_init = client.post("/api/init_password", json={"password": "NewPassword123", "password_confirm": "NewPassword123"})
+            res_init = client.post(
+                "/api/init_password",
+                data=json.dumps({"password": "NewPassword123", "password_confirm": "NewPassword123"}),
+                content_type="application/json"
+            )
             self.assertEqual(res_init.status_code, 409)
 
     def test_ensure_global_sso_pure_passkey_routing_and_pagination(self):
@@ -846,6 +850,70 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     t.join()
                 final_meta = kam_app.load_oidc_clients()
                 self.assertEqual(len(final_meta), 12)
+
+    def test_ssl_certificates_error_propagation_and_sse_headers(self):
+        """验证 1Panel API 不可用时 /api/ssl/certificates 明确返回错误、v2 版本偏好缓存以及 /api/logs 无 hop-by-hop 头"""
+        import app as kam_app
+        from unittest.mock import patch, MagicMock
+
+        client = kam_app.app.test_client()
+        with patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"):
+            with client.session_transaction() as sess:
+                sess["logged_in"] = True
+                sess["user"] = kam_app.ADMIN_USERNAME
+                sess["csrf_token"] = "tok"
+
+            # 1. 模拟 1panel-agent 超时 (call_1panel_api 返回 None) -> 必须返回 success=False 而非静默空列表
+            with patch.object(kam_app, "ONEPANEL_API_KEY", "dummy-key"), \
+                 patch.object(kam_app, "call_1panel_api", return_value=None):
+                res = client.get("/api/ssl/certificates")
+                self.assertEqual(res.status_code, 200)
+                body = json.loads(res.get_data(as_text=True))
+                self.assertFalse(body["success"])
+                self.assertIn("1panel-agent", body["error"])
+
+            # 2. 模拟 1Panel 返回非 200 业务码 -> 返回明确错误
+            with patch.object(kam_app, "ONEPANEL_API_KEY", "dummy-key"), \
+                 patch.object(kam_app, "call_1panel_api", return_value={"code": 500, "message": "internal error"}):
+                res = client.get("/api/ssl/certificates")
+                body = json.loads(res.get_data(as_text=True))
+                self.assertFalse(body["success"])
+                self.assertIn("internal error", body["error"])
+
+            # 3. 验证 call_1panel_api 降级至 /api/v2/ 后缓存版本偏好，第二次调用直接命中 /api/v2/
+            requested_urls = []
+            def fake_request(method, url, **kwargs):
+                requested_urls.append(url)
+                resp = MagicMock()
+                if "/api/v1/" in url:
+                    resp.status_code = 200
+                    resp.text = "<!DOCTYPE html><html>Access Temporarily Unavailable</html>"
+                else:
+                    resp.status_code = 200
+                    resp.text = '{"code":200,"data":{"items":[]}}'
+                    resp.json.return_value = {"code": 200, "data": {"items": []}}
+                return resp
+
+            with patch.object(kam_app, "ONEPANEL_API_KEY", "dummy-key"), \
+                 patch.object(kam_app, "ONEPANEL_PORT", 10232), \
+                 patch.object(kam_app, "_ONEPANEL_API_VERSION_PREF", None), \
+                 patch.object(kam_app._HTTP_SESSION, "request", side_effect=fake_request):
+                r1 = kam_app.call_1panel_api("/api/v1/websites/ssl/search", "POST", {"page": 1, "pageSize": 10})
+                r2 = kam_app.call_1panel_api("/api/v1/websites/ssl/search", "POST", {"page": 1, "pageSize": 10})
+                self.assertEqual(r1["code"], 200)
+                self.assertEqual(r2["code"], 200)
+                self.assertEqual(len(requested_urls), 3)
+                self.assertIn("/api/v1/", requested_urls[0])
+                self.assertIn("/api/v2/", requested_urls[1])
+                self.assertIn("/api/v2/", requested_urls[2])
+
+            # 4. 验证 /api/logs 不包含 PEP 3333 禁用的 Connection 响应头
+            res_logs = client.get("/api/logs", buffered=False)
+            try:
+                self.assertEqual(res_logs.status_code, 200)
+                self.assertNotIn("Connection", res_logs.headers)
+            finally:
+                res_logs.close()
 
 if __name__ == '__main__':
     unittest.main()

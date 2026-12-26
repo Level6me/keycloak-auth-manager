@@ -558,11 +558,15 @@ async function populateModalDomainSslCerts(selectedSslId = 0) {
         try {
             const res = await fetch('/api/ssl/certificates');
             const data = await res.json();
-            if (data.certificates) {
+            if (data.success && data.certificates) {
                 cachedSslCertificates = data.certificates;
                 certs = data.certificates;
+            } else if (data.error) {
+                showToast('加载证书列表失败: ' + data.error, 'error');
             }
-        } catch (e) {}
+        } catch (e) {
+            showToast('加载证书列表异常', 'error');
+        }
     }
 
     let html = '<option value="0">【未指定 / 自动匹配】</option>';
