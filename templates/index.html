@@ -1064,6 +1064,18 @@
             </div>
         </div>
 
+        <!-- Bypass Auth Paths -->
+        <div class="card" style="padding: 12px 16px; margin-bottom: 16px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px;">
+                <span style="font-size: 13px; font-weight: 700;">免认证路径</span>
+                <div style="display: flex; gap: 6px;">
+                    <button type="button" class="pill-btn" onclick="addBypassPathRow('modalBypassPathsList')" style="padding: 2px 8px; font-size: 11px;">+ 添加</button>
+                    <button type="button" class="btn accent sm" id="btnSaveBypassPaths" onclick="saveBypassPathsAjax()" style="padding: 3px 10px; font-size: 11px;">保存</button>
+                </div>
+            </div>
+            <div id="modalBypassPathsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
+        </div>
+
         <!-- Details Info -->
         <div class="card" style="padding: 12px 16px; margin-bottom: 16px;">
             <div class="setting-row" style="padding: 8px 0; border-bottom: 1px solid var(--border-subtle); flex-wrap: wrap; gap: 6px;">
@@ -1632,6 +1644,14 @@
                 </div>
             </div>
 
+            <div class="card" style="background: var(--card-sec); border-color: var(--border-subtle); padding: 12px 14px; margin: 14px 0;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;">
+                    <span style="font-size: 12px; font-weight: 700; color: var(--text);">免认证路径</span>
+                    <button type="button" class="pill-btn" onclick="addBypassPathRow('addBypassPathsList')" style="padding: 2px 8px; font-size: 11px;">+ 添加</button>
+                </div>
+                <div id="addBypassPathsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
+            </div>
+
             <div style="display: flex; gap: 10px; margin-top: 16px;">
                 <button type="button" class="btn secondary w-full" onclick="closeAddDomainModal()" style="padding: 11px;">取 消</button>
                 <button type="submit" id="addSubmitBtn" class="btn accent w-full" style="padding: 11px;">🚀 立即创建</button>
@@ -1972,6 +1992,7 @@ function openAddDomainModal() {
         form.reset();
         selectAddTargetType('local');
         toggleAddSSLSection(false);
+        if (typeof renderBypassPathRows === 'function') renderBypassPathRows('addBypassPathsList', []);
     }
     loadCloudflareZones();
     load1PanelAccounts();
@@ -2041,6 +2062,18 @@ document.getElementById('authAddForm').addEventListener('submit', async function
         formData.delete('dns_id');
     }
 
+    if (typeof collectBypassPathRows === 'function') {
+        const bpRes = collectBypassPathRows('addBypassPathsList');
+        if (bpRes.error) {
+            showToast(bpRes.error, 'warning');
+            btn.disabled = false;
+            btn.innerHTML = '🚀 立即创建';
+            stopLogStream();
+            return;
+        }
+        formData.set('bypass_paths', JSON.stringify(bpRes.items));
+    }
+
     formData.append('_csrf_token', getCsrfToken());
     try {
         const res = await fetch('/api/create', { method: 'POST', body: formData });
@@ -2103,6 +2136,18 @@ async function saveSettingsAjax() {
     formData.append('cloudflare_server_ip', document.getElementById('set_cloudflare_server_ip').value);
     formData.append('has_cloudflare_proxied_field', '1');
     formData.append('cloudflare_proxied', document.getElementById('set_cloudflare_proxied').checked ? 'true' : 'false');
+    if (typeof collectBypassPathRows === 'function') {
+        const bpRes = collectBypassPathRows('addBypassPathsList');
+        if (bpRes.error) {
+            showToast(bpRes.error, 'warning');
+            btn.disabled = false;
+            btn.innerHTML = '🚀 立即创建';
+            stopLogStream();
+            return;
+        }
+        formData.set('bypass_paths', JSON.stringify(bpRes.items));
+    }
+
     formData.append('_csrf_token', getCsrfToken());
 
     try {

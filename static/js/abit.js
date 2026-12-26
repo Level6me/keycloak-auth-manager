@@ -399,6 +399,7 @@ function openDomainDetail(domain) {
 
     // 填充与加载 1Panel 关联证书选择器
     populateModalDomainSslCerts(auth.ssl_id || 0);
+    renderBypassPathRows('modalBypassPathsList', auth.bypass_paths || []);
 
     updateModalSwitchBadges(auth);
 
@@ -479,6 +480,123 @@ async function saveTargetPortAjax() {
             btn.textContent = '💾 保存';
         }
         showToast('网络通信异常: ' + e.message, 'error');
+    }
+}
+
+function createBypassPathRowEl(item = {}) {
+    const row = document.createElement('div');
+    row.className = 'bypass-path-row';
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+    const pathVal = typeof item === 'string' ? item : (item.path || '');
+    const streamChecked = typeof item === 'object' && item.buffering === false;
+    const noBodyChecked = typeof item === 'object' && item.pass_request_body === false;
+    const timeoutVal = (typeof item === 'object' && item.read_timeout) ? String(item.read_timeout) : '';
+
+    row.innerHTML = `
+        <input type="text" class="input-box bp-path" value="${escapeHtml(pathVal)}" placeholder="/webhook/" style="flex:2;min-width:120px;padding:5px 8px;font-size:12px;font-family:monospace;">
+        <label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--text-sec);white-space:nowrap;cursor:pointer;" title="关闭 proxy_buffering">
+            <input type="checkbox" class="bp-stream" ${streamChecked ? 'checked' : ''}>流式
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--text-sec);white-space:nowrap;cursor:pointer;" title="proxy_pass_request_body off">
+            <input type="checkbox" class="bp-nobody" ${noBodyChecked ? 'checked' : ''}>无体
+        </label>
+        <input type="number" class="input-box bp-timeout" value="${escapeHtml(timeoutVal)}" placeholder="超时s" min="10" max="3600" style="width:68px;padding:5px 6px;font-size:11px;">
+        <button type="button" class="icon-btn" onclick="this.parentElement.remove()" style="width:26px;height:26px;font-size:12px;cursor:pointer;" title="删除">✕</button>
+    `;
+    return row;
+}
+
+function renderBypassPathRows(containerId, list = []) {
+    const wrap = document.getElementById(containerId);
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    (Array.isArray(list) ? list : []).forEach(item => {
+        wrap.appendChild(createBypassPathRowEl(item));
+    });
+}
+
+function addBypassPathRow(containerId) {
+    const wrap = document.getElementById(containerId);
+    if (!wrap) return;
+    const row = createBypassPathRowEl({});
+    wrap.appendChild(row);
+    const inp = row.querySelector('.bp-path');
+    if (inp) inp.focus();
+}
+
+function collectBypassPathRows(containerId) {
+    const wrap = document.getElementById(containerId);
+    if (!wrap) return { items: [], error: null };
+    const items = [];
+    const rows = wrap.querySelectorAll('.bypass-path-row');
+    for (const row of rows) {
+        const path = (row.querySelector('.bp-path')?.value || '').trim();
+        if (!path) continue;
+        if (path === '/' || path.startsWith('/oauth2') || !/^\/[A-Za-z0-9._/\-]+$/.test(path) || path.includes('..')) {
+            return { items: [], error: '免认证路径非法: ' + path };
+        }
+        const entry = { path };
+        if (row.querySelector('.bp-stream')?.checked) entry.buffering = false;
+        if (row.querySelector('.bp-nobody')?.checked) entry.pass_request_body = false;
+        const rtRaw = (row.querySelector('.bp-timeout')?.value || '').trim();
+        if (rtRaw) {
+            const rt = parseInt(rtRaw, 10);
+            if (isNaN(rt) || rt < 10 || rt > 3600) {
+                return { items: [], error: '超时范围须为 10 ~ 3600 秒' };
+            }
+            entry.read_timeout = rt;
+        }
+        items.push(entry);
+    }
+    return { items, error: null };
+}
+
+async function saveBypassPathsAjax() {
+    if (!currentDetailDomain) return;
+    const domain = currentDetailDomain;
+    const collected = collectBypassPathRows('modalBypassPathsList');
+    if (collected.error) {
+        showToast(collected.error, 'warning');
+        return;
+    }
+    const btn = document.getElementById('btnSaveBypassPaths');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '保存中...';
+    }
+    try {
+        const fd = new FormData();
+        fd.append('bypass_paths', JSON.stringify(collected.items));
+        fd.append('_csrf_token', (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '');
+        const res = await fetch(`/api/domain/${domain}/bypass_paths`, { method: 'POST', body: fd });
+        const rawText = await res.text();
+        let data = null;
+        try {
+            data = JSON.parse(rawText);
+        } catch (_e) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+        if (data.success) {
+            if (cachedDomainsData[domain]) {
+                cachedDomainsData[domain].bypass_paths = data.bypass_paths || [];
+                if (data.nginx_config) {
+                    cachedDomainsData[domain].nginx_config = data.nginx_config;
+                    const pre = document.getElementById('modalNginxPre');
+                    if (pre) pre.textContent = data.nginx_config;
+                }
+            }
+            renderBypassPathRows('modalBypassPathsList', data.bypass_paths || []);
+            showToast('免认证路径已更新', 'success');
+        } else {
+            showToast('保存失败: ' + (data.error || '未知错误'), 'error');
+        }
+    } catch (e) {
+        showToast('网络通信异常: ' + e.message, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '保存';
+        }
     }
 }
 
@@ -1667,6 +1785,7 @@ function openAddDomainModal() {
         form.reset();
         if (typeof selectAddTargetType === 'function') selectAddTargetType('local');
         if (typeof toggleAddSSLSection === 'function') toggleAddSSLSection(false);
+        if (typeof renderBypassPathRows === 'function') renderBypassPathRows('addBypassPathsList', []);
     }
     if (typeof loadCloudflareZones === 'function') loadCloudflareZones();
     if (typeof load1PanelAccounts === 'function') load1PanelAccounts();
@@ -1698,6 +1817,10 @@ window.handleAuthMethodsToggle = handleAuthMethodsToggle;
 window.openDomainDetail = openDomainDetail;
 window.closeDetailModal = closeDetailModal;
 window.handleModalToggle = handleModalToggle;
+window.addBypassPathRow = addBypassPathRow;
+window.renderBypassPathRows = renderBypassPathRows;
+window.collectBypassPathRows = collectBypassPathRows;
+window.saveBypassPathsAjax = saveBypassPathsAjax;
 
 
 // ─── 全局事件委托：监听用户管理操作按钮点击，杜绝 DOM 重绘丢失或内联调用偶发无响应 ───

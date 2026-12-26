@@ -2360,6 +2360,77 @@ def _atomic_write_text_file(file_path, content, mode=0o644):
             except OSError:
                 pass
 
+def _parse_bypass_paths_input(raw_value):
+    """校验并规范化站点免认证路径配置（支持 JSON 数组或换行/逗号分隔路径）。返回 (list, None) 或 (None, err_msg)。"""
+    if raw_value is None:
+        return [], None
+    if isinstance(raw_value, str):
+        s = raw_value.strip()
+        if not s:
+            return [], None
+        if s.startswith("["):
+            try:
+                items = json.loads(s)
+            except ValueError:
+                return None, "免认证路径 JSON 格式非法"
+            if not isinstance(items, list):
+                return None, "免认证路径必须为列表格式"
+        else:
+            items = [p.strip() for p in re.split(r'[\r\n,]+', s) if p.strip()]
+    elif isinstance(raw_value, list):
+        items = raw_value
+    else:
+        return None, "免认证路径参数类型非法"
+
+    if len(items) > 30:
+        return None, "免认证路径最多配置 30 条"
+
+    normalized = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            raw_path = item.strip()
+            pass_req_body = True
+            buffering = True
+            read_timeout = None
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path", "")).strip()
+            pass_req_body = item.get("pass_request_body", True) is not False
+            buffering = item.get("buffering", True) is not False
+            read_timeout = item.get("read_timeout")
+            if read_timeout == "" or read_timeout is False:
+                read_timeout = None
+        else:
+            return None, "免认证路径条目格式非法"
+
+        if not raw_path:
+            continue
+        if raw_path == "/":
+            return None, "禁止将根路径 / 设为免认证路径"
+        if raw_path.startswith("/oauth2"):
+            return None, "禁止覆盖 /oauth2 认证保留路径"
+        if ".." in raw_path or not re.match(r'^/[A-Za-z0-9._/\-]+$', raw_path):
+            return None, f"免认证路径格式非法: {raw_path}"
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+
+        entry = {"path": raw_path}
+        if not pass_req_body:
+            entry["pass_request_body"] = False
+        if not buffering:
+            entry["buffering"] = False
+        if read_timeout is not None:
+            try:
+                rt = int(read_timeout)
+                if not (10 <= rt <= 3600):
+                    return None, f"超时时间必须在 10 ~ 3600 秒之间: {read_timeout}"
+                entry["read_timeout"] = rt
+            except (ValueError, TypeError):
+                return None, f"超时时间格式非法: {read_timeout}"
+        normalized.append(entry)
+    return normalized, None
+
 def _render_bypass_locations(bypass_paths, target_upstream):
     """生成站点白名单免认证 location 块（严格校验路径防注入，且 100% 兼容 1Panel Go Nginx Parser）"""
     if not isinstance(bypass_paths, list) or not bypass_paths:
@@ -2415,7 +2486,7 @@ def _render_bypass_locations(bypass_paths, target_upstream):
         blocks.append("\n".join(lines))
     return ("\n\n".join(blocks) + "\n\n") if blocks else ""
 
-def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=True, users_data=None, admin_role_users=None):
+def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=True, users_data=None, admin_role_users=None, bypass_paths_override=None):
     proxy_conf = get_proxy_conf_path(domain)
     if not proxy_conf:
         log("未找到 OpenResty 站点目录，无法生成反代配置文件")
@@ -2670,7 +2741,8 @@ end
 """
 
         proto_detect_directive = f"    set_by_lua_file $real_proto {lua_container_dir}/real_proto.lua;"
-        bypass_locations_block = _render_bypass_locations(site_info.get('bypass_paths'), target_upstream)
+        effective_bypass = bypass_paths_override if bypass_paths_override is not None else site_info.get('bypass_paths')
+        bypass_locations_block = _render_bypass_locations(effective_bypass, target_upstream)
 
         # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令且避免空双引号字面量，100% 兼容 1Panel Go Nginx Parser）
         new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
@@ -3704,6 +3776,10 @@ def api_create():
     if not allow_passkey and not allow_password:
         return jsonify({"success": False, "error": "必须至少启用一种登录认证方式（Passkey 或密码）"}), 400
 
+    bypass_paths, bypass_err = _parse_bypass_paths_input(request.form.get('bypass_paths', ''))
+    if bypass_err:
+        return jsonify({"success": False, "error": bypass_err}), 400
+
     
     # 1. 优先执行 Cloudflare DNS 记录添加 (若启用)
     cf_add_dns = request.form.get('cf_add_dns', 'false').lower() in ['true', '1', 'on']
@@ -3756,7 +3832,8 @@ def api_create():
             'ssl_enabled': _site_ssl_now,
             'auth_enabled': True,
             'allow_passkey': allow_passkey,
-            'allow_password': allow_password
+            'allow_password': allow_password,
+            'bypass_paths': bypass_paths
         }
         save_data(fresh_data)
     sync_site_policy_to_keycloak_theme()
@@ -4937,7 +5014,8 @@ def api_update_domain_auth_methods(domain):
 
         oauth_port, client_id, container_name = get_domain_sso_profile({
             'allow_passkey': allow_passkey,
-            'allow_password': allow_password
+            'allow_password': allow_password,
+            'bypass_paths': bypass_paths
         })
 
         auth['oauth_port'] = oauth_port
@@ -5040,6 +5118,55 @@ def api_update_domain_target(domain):
             "success": True,
             "target_host": target_host,
             "target_port": target_port,
+            "nginx_config": new_conf
+        })
+
+    return jsonify({"success": False, "error": "更新 Nginx 反代配置失败"}), 500
+
+
+@app.route('/api/domain/<domain>/bypass_paths', methods=['POST'])
+def api_update_domain_bypass_paths(domain):
+    domain = domain.strip().lower()
+    if not is_valid_domain(domain):
+        return jsonify({"success": False, "error": "域名格式非法"}), 400
+
+    raw_val = request.form.get('bypass_paths')
+    if raw_val is None and request.is_json:
+        jb = request.get_json(silent=True)
+        if isinstance(jb, dict):
+            raw_val = jb.get('bypass_paths')
+
+    parsed_paths, err_msg = _parse_bypass_paths_input(raw_val)
+    if err_msg:
+        return jsonify({"success": False, "error": err_msg}), 400
+
+    with _data_lock:
+        data = load_data()
+        if domain not in data:
+            return jsonify({"success": False, "error": "域名配置不存在"}), 404
+        auth = data[domain]
+        target_host = auth.get('target_host', '127.0.0.1')
+        target_port = auth.get('target_port') or auth.get('port') or 80
+        oauth_port = auth.get('oauth_port', GLOBAL_SSO_PORT)
+        auth_enabled = auth.get('auth_enabled', True)
+        proxy_enabled = auth.get('proxy_enabled', True)
+
+    new_conf = update_nginx_config(
+        domain, oauth_port, target_host, target_port,
+        auth_enabled, proxy_enabled, reload_nginx=True,
+        bypass_paths_override=parsed_paths
+    )
+    if new_conf:
+        with _data_lock:
+            data = load_data()
+            if domain in data:
+                data[domain]['bypass_paths'] = parsed_paths
+                data[domain]['nginx_config'] = new_conf
+                save_data(data)
+        log(f"域名 {domain} 免认证路径已更新为 {[p['path'] for p in parsed_paths]}")
+        return jsonify({
+            "success": True,
+            "bypass_paths": parsed_paths,
             "nginx_config": new_conf
         })
 

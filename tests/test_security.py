@@ -1014,5 +1014,40 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertNotIn("_by_lua_block", bp_conf)
                     self.assertNotIn('""', bp_conf)
 
+            # 8. 验证 /api/domain/<domain>/bypass_paths 通用免认证路径校验与持久化接口
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_data = os.path.join(tmpdir, "data.json")
+                with open(tmp_data, "w", encoding="utf-8") as df:
+                    json.dump({"app.example.com": {"target_host": "127.0.0.1", "target_port": 8080, "oauth_port": 4180, "auth_enabled": True, "proxy_enabled": True}}, df)
+                with patch.object(kam_app, "DATA_FILE", tmp_data), \
+                     patch.object(kam_app, "update_nginx_config", return_value="location ^~ /webhook/ { auth_request off; }") as mock_upd:
+                    # 拒绝根路径 /
+                    r_bad1 = client.post(
+                        "/api/domain/app.example.com/bypass_paths",
+                        data={"bypass_paths": json.dumps([{"path": "/"}]), "_csrf_token": "tok"}
+                    )
+                    self.assertEqual(r_bad1.status_code, 400)
+                    # 拒绝 /oauth2 保留路径
+                    r_bad2 = client.post(
+                        "/api/domain/app.example.com/bypass_paths",
+                        data={"bypass_paths": "/oauth2/sign_in", "_csrf_token": "tok"}
+                    )
+                    self.assertEqual(r_bad2.status_code, 400)
+                    # 合法保存
+                    valid_bp = [
+                        {"path": "/webhook/", "pass_request_body": False},
+                        {"path": "/public/", "buffering": False, "read_timeout": 300}
+                    ]
+                    r_ok = client.post(
+                        "/api/domain/app.example.com/bypass_paths",
+                        data={"bypass_paths": json.dumps(valid_bp), "_csrf_token": "tok"}
+                    )
+                    self.assertEqual(r_ok.status_code, 200)
+                    body_ok = json.loads(r_ok.get_data(as_text=True))
+                    self.assertTrue(body_ok["success"])
+                    self.assertEqual(body_ok["bypass_paths"], valid_bp)
+                    self.assertEqual(kam_app.load_data()["app.example.com"]["bypass_paths"], valid_bp)
+                    mock_upd.assert_called_once()
+
 if __name__ == '__main__':
     unittest.main()
