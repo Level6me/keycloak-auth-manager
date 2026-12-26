@@ -1575,9 +1575,134 @@ GLOBAL_PASSWORD_SSO_PORT = 4182
 GLOBAL_PASSWORD_SSO_CLIENT_ID = "global-sso-password"
 GLOBAL_PASSWORD_SSO_CONTAINER = "oauth2-proxy-password-sso"
 
-ALL_GLOBAL_SSO_CLIENTS = (GLOBAL_SSO_CLIENT_ID, GLOBAL_PASSKEY_SSO_CLIENT_ID, GLOBAL_PASSWORD_SSO_CLIENT_ID)
+# 面向原生客户端（iOS / macOS / Android / Desktop）的通用 Public PKCE OIDC 客户端常量
+GLOBAL_NATIVE_SSO_CLIENT_ID = "global-native-sso"
+GLOBAL_NATIVE_PASSKEY_CLIENT_ID = "global-native-passkey"
+DEFAULT_NATIVE_REDIRECT_URI = "keycloak-auth-native://auth/callback"
+
+ALL_GLOBAL_SSO_CLIENTS = (
+    GLOBAL_SSO_CLIENT_ID,
+    GLOBAL_PASSKEY_SSO_CLIENT_ID,
+    GLOBAL_PASSWORD_SSO_CLIENT_ID,
+    GLOBAL_NATIVE_SSO_CLIENT_ID,
+    GLOBAL_NATIVE_PASSKEY_CLIENT_ID,
+)
 ALL_GLOBAL_SSO_CONTAINERS = (GLOBAL_SSO_CONTAINER, GLOBAL_PASSKEY_SSO_CONTAINER, GLOBAL_PASSWORD_SSO_CONTAINER)
 ALL_GLOBAL_SSO_PORTS = (GLOBAL_SSO_PORT, GLOBAL_PASSKEY_SSO_PORT, GLOBAL_PASSWORD_SSO_PORT)
+
+_FORBIDDEN_CUSTOM_SCHEMES = {"javascript", "data", "vbscript", "file", "blob", "about", "ws", "wss", "ftp"}
+_CUSTOM_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
+
+
+def _is_safe_native_redirect_uri(uri):
+    """校验符合 RFC 8252 规范的原生客户端自定义回调 Scheme（拒绝危险协议、通配符与注入字符）"""
+    if not uri or not isinstance(uri, str):
+        return False
+    if len(uri) > 256 or any(ch in uri for ch in ('\r', '\n', ' ', '\t', '"', "'", '<', '>', '\\', '*', ';')):
+        return False
+    if "://" not in uri:
+        return False
+    parsed = urlparse(uri)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("http", "https") or scheme in _FORBIDDEN_CUSTOM_SCHEMES:
+        return False
+    if not _CUSTOM_SCHEME_RE.fullmatch(scheme):
+        return False
+    if parsed.username or parsed.password or parsed.fragment:
+        return False
+    if not (parsed.netloc or (parsed.path and parsed.path != "/")):
+        return False
+    return True
+
+
+def _get_native_redirect_uris():
+    """读取受控的原生客户端回调 URI 白名单（默认包含标准回调，绝不使用通配符）"""
+    uris = [DEFAULT_NATIVE_REDIRECT_URI]
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            extra = cfg.get("native_redirect_uris") or []
+            if isinstance(extra, list):
+                for item in extra:
+                    u = str(item or "").strip()
+                    if u and u not in uris and _is_safe_native_redirect_uri(u):
+                        uris.append(u)
+        except Exception:
+            pass
+    return uris
+
+
+def _ensure_client_audience_mapper(client_uuid, audience_client_id):
+    """确保 Keycloak OIDC 客户端携带 oidc-audience-mapper，使 JWT aud 包含 client_id 以供 oauth2-proxy 离线验签"""
+    if not client_uuid or not audience_client_id:
+        return False
+    mapper_name = f"audience-{audience_client_id}"
+    mappers, code, _ = call_keycloak_api(f"clients/{client_uuid}/protocol-mappers/models", "GET")
+    if code == 200 and isinstance(mappers, list):
+        for m in mappers:
+            cfg = m.get("config") or {}
+            if m.get("protocolMapper") == "oidc-audience-mapper" and cfg.get("included.client.audience") == audience_client_id:
+                return True
+    payload = {
+        "name": mapper_name,
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-audience-mapper",
+        "consentRequired": False,
+        "config": {
+            "included.client.audience": audience_client_id,
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+        },
+    }
+    _, c_code, _ = call_keycloak_api(f"clients/{client_uuid}/protocol-mappers/models", "POST", json_data=payload)
+    return c_code in (200, 201, 204)
+
+
+def _ensure_native_public_client(client_id, flow_id, display_name):
+    """同步面向原生客户端（iOS/macOS/Android/Desktop）的 Public PKCE OIDC 客户端"""
+    if not flow_id:
+        return False, "未找到对应的 Keycloak 浏览器认证流"
+    redirect_uris = _get_native_redirect_uris()
+    client_payload = {
+        "clientId": client_id,
+        "name": display_name,
+        "enabled": True,
+        "publicClient": True,
+        "protocol": "openid-connect",
+        "standardFlowEnabled": True,
+        "directAccessGrantsEnabled": False,
+        "redirectUris": redirect_uris,
+        "webOrigins": [],
+        "attributes": {
+            "pkce.code.challenge.method": "S256",
+            "post.logout.redirect.uris": "+",
+        },
+        "authenticationFlowBindingOverrides": {"browser": flow_id},
+    }
+    try:
+        clients_res, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
+        cid = None
+        if code == 200 and isinstance(clients_res, list) and clients_res:
+            cid = clients_res[0].get("id")
+            if cid:
+                _, u_code, _ = call_keycloak_api(f"clients/{cid}", "PUT", json_data=client_payload)
+                if u_code in (200, 204):
+                    _ensure_client_audience_mapper(cid, client_id)
+                    log(f"Keycloak 原生 Public PKCE 客户端 {client_id} 已同步更新")
+                    return True, ""
+        elif code == 200 and isinstance(clients_res, list) and not clients_res:
+            _, c_code, _ = call_keycloak_api("clients", "POST", json_data=client_payload)
+            if c_code in (200, 201, 204):
+                c_list, c2, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
+                if c2 == 200 and isinstance(c_list, list) and c_list:
+                    _ensure_client_audience_mapper(c_list[0].get("id"), client_id)
+                log(f"Keycloak 原生 Public PKCE 客户端 {client_id} 已创建")
+                return True, ""
+    except Exception as e:
+        log(f"同步原生 Public PKCE 客户端 {client_id} 异常: {e}")
+        return False, str(e)
+    return False, f"同步原生客户端 {client_id} 失败"
 
 def get_domain_sso_profile(site_data):
     """根据站点认证策略返回 (port, client_id, container_name)，实现混合/纯Passkey/纯密码后端流物理隔离"""
@@ -1862,7 +1987,6 @@ def _sync_keycloak_session_timeouts(ttl_days):
         log(f"同步 Keycloak 会话有效期异常: {e}")
     return False
 
-
 def _ping_sso_redis(port, password, timeout=1.5):
     """使用原生 RESP 协议校验本机 Redis 鉴权与存活状态（零第三方依赖）"""
     import socket as _socket
@@ -1957,10 +2081,16 @@ def _ensure_sso_redis_container():
     return None, None
 
 
-def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True, session_ttl_days=None, redis_url=None, redis_password=None):
-    """启动或重载指定的 oauth2-proxy 常驻代理容器服务（支持 Redis Session Store、自定义免登录天数、配置哈希幂等防无变更重建）"""
+def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True, session_ttl_days=None, redis_url=None, redis_password=None, extra_jwt_audiences=None):
+    """启动或重载指定的 oauth2-proxy 常驻代理容器服务（支持 Redis Session Store、原生 Bearer JWT 验签、自定义免登录天数与配置哈希幂等）"""
     with _sso_container_lock:
         _, _, kc_issuer_base = get_keycloak_admin_credentials()
+        issuer_url = f"{kc_issuer_base}/realms/master"
+        extra_jwt_pairs = [
+            f"{issuer_url}={aud}"
+            for aud in (extra_jwt_audiences or [])
+            if aud
+        ]
         try:
             ttl_days = max(1, min(365, int(session_ttl_days if session_ttl_days is not None else SESSION_TTL_DAYS)))
         except (ValueError, TypeError):
@@ -1978,7 +2108,7 @@ def _ensure_single_sso_container(container_name, client_id, client_secret, port,
 
         env_lines = [
             "OAUTH2_PROXY_PROVIDER=oidc",
-            f"OAUTH2_PROXY_OIDC_ISSUER_URL={kc_issuer_base}/realms/master",
+            f"OAUTH2_PROXY_OIDC_ISSUER_URL={issuer_url}",
             f"OAUTH2_PROXY_CLIENT_ID={client_id}",
             f"OAUTH2_PROXY_CLIENT_SECRET={client_secret}",
             f"OAUTH2_PROXY_COOKIE_NAME={cookie_name}",
@@ -1998,12 +2128,16 @@ def _ensure_single_sso_container(container_name, client_id, client_secret, port,
             "OAUTH2_PROXY_EMAIL_DOMAINS=*",
             "OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true",
             "OAUTH2_PROXY_OIDC_EMAIL_CLAIM=preferred_username",
+            "OAUTH2_PROXY_USER_ID_CLAIM=preferred_username",
             "OAUTH2_PROXY_SET_XAUTHREQUEST=true",
             "OAUTH2_PROXY_PASS_ACCESS_TOKEN=false",
             "OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=false",
+            "OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS=true",
             "OAUTH2_PROXY_REVERSE_PROXY=true",
             f"OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:{port}",
         ]
+        if extra_jwt_pairs:
+            env_lines.append(f"OAUTH2_PROXY_EXTRA_JWT_ISSUERS={','.join(extra_jwt_pairs)}")
         if redis_url:
             env_lines.extend([
                 "OAUTH2_PROXY_SESSION_STORE_TYPE=redis",
@@ -2184,6 +2318,10 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             if not ok3:
                 return False, f"纯密码 SSO 客户端同步失败: {err3}"
 
+        # 2.6 同步面向原生客户端的 Public PKCE 客户端（非致命，确保向后兼容旧环境）
+        _ensure_native_public_client(GLOBAL_NATIVE_SSO_CLIENT_ID, hybrid_flow_id, "Global Native SSO (PKCE)")
+        _ensure_native_public_client(GLOBAL_NATIVE_PASSKEY_CLIENT_ID, passkey_flow_id, "Global Native Passkey SSO (PKCE)")
+
         # 3. 准备共享 Cookie Secret 与域名列表
         try:
             with _data_lock:
@@ -2210,7 +2348,7 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             _sync_keycloak_session_timeouts(SESSION_TTL_DAYS)
         redis_url, redis_pwd = _ensure_sso_redis_container()
 
-        # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180)
+        # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180，兼容混合与 Passkey 原生 Bearer JWT)
         c_ok1, c_err1 = _ensure_single_sso_container(
             container_name=GLOBAL_SSO_CONTAINER,
             client_id=GLOBAL_SSO_CLIENT_ID,
@@ -2222,12 +2360,13 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             cookie_secure=cookie_secure,
             session_ttl_days=SESSION_TTL_DAYS,
             redis_url=redis_url,
-            redis_password=redis_pwd
+            redis_password=redis_pwd,
+            extra_jwt_audiences=[GLOBAL_NATIVE_SSO_CLIENT_ID, GLOBAL_NATIVE_PASSKEY_CLIENT_ID]
         )
         if not c_ok1:
             return False, c_err1
 
-        # 5. 启动/维护 Passkey 专用代理容器 (127.0.0.1:4181)
+        # 5. 启动/维护 Passkey 专用代理容器 (127.0.0.1:4181，严格仅接受 Passkey 签发的原生 Bearer JWT)
         c_ok2, c_err2 = _ensure_single_sso_container(
             container_name=GLOBAL_PASSKEY_SSO_CONTAINER,
             client_id=GLOBAL_PASSKEY_SSO_CLIENT_ID,
@@ -2239,7 +2378,8 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             cookie_secure=cookie_secure,
             session_ttl_days=SESSION_TTL_DAYS,
             redis_url=redis_url,
-            redis_password=redis_pwd
+            redis_password=redis_pwd,
+            extra_jwt_audiences=[GLOBAL_NATIVE_PASSKEY_CLIENT_ID]
         )
         if not c_ok2:
             return False, c_err2
@@ -2257,13 +2397,14 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
                 cookie_secure=cookie_secure,
                 session_ttl_days=SESSION_TTL_DAYS,
                 redis_url=redis_url,
-                redis_password=redis_pwd
+                redis_password=redis_pwd,
+                extra_jwt_audiences=[GLOBAL_NATIVE_SSO_CLIENT_ID]
             )
             if not c_ok3:
                 return False, c_err3
-            log("三路 SSO 代理服务已全部就绪 (4180 混合 + 4181 纯 Passkey + 4182 纯密码)")
+            log("三路 SSO 代理服务已全部就绪 (4180 混合 + 4181 纯 Passkey + 4182 纯密码，已支持原生 Bearer JWT 验签)")
         else:
-            log("双 SSO 代理服务已全部就绪 (4180 混合模式 + 4181 Passkey 专用)")
+            log("双 SSO 代理服务已全部就绪 (4180 混合模式 + 4181 Passkey 专用，已支持原生 Bearer JWT 验签)")
         return True, ""
 
 
@@ -2941,8 +3082,43 @@ end
         effective_bypass = bypass_paths_override if bypass_paths_override is not None else site_info.get('bypass_paths')
         bypass_locations_block = _render_bypass_locations(effective_bypass, target_upstream)
 
+        if allow_passkey and not allow_password:
+            native_auth_mode = "passkey_only"
+            native_client_id = GLOBAL_NATIVE_PASSKEY_CLIENT_ID
+        elif not allow_passkey and allow_password:
+            native_auth_mode = "password_only"
+            native_client_id = GLOBAL_NATIVE_SSO_CLIENT_ID
+        else:
+            native_auth_mode = "hybrid"
+            native_client_id = GLOBAL_NATIVE_SSO_CLIENT_ID
+
+        well_known_block = ""
+        if safe_kc_url:
+            issuer_clean = f"{safe_kc_url}/realms/master"
+            discovery_payload = json.dumps({
+                "auth_type": "oidc",
+                "issuer": issuer_clean,
+                "authorization_endpoint": f"{issuer_clean}/protocol/openid-connect/auth",
+                "token_endpoint": f"{issuer_clean}/protocol/openid-connect/token",
+                "end_session_endpoint": f"{issuer_clean}/protocol/openid-connect/logout",
+                "client_id": native_client_id,
+                "auth_mode": native_auth_mode,
+                "pkce": "S256",
+                "scope": "openid profile email",
+                "redirect_uri": DEFAULT_NATIVE_REDIRECT_URI,
+            }, ensure_ascii=True, separators=(",", ":"))
+            well_known_block = f"""# 原生客户端标准 OIDC 发现元数据（纯公开只读，不含任何密钥）
+location = /.well-known/auth-client.json {{
+    default_type application/json;
+    add_header Cache-Control "public, max-age=300";
+    add_header X-Content-Type-Options "nosniff";
+    return 200 '{discovery_payload}';
+}}
+
+"""
+
         # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令且避免空双引号字面量，100% 兼容 1Panel Go Nginx Parser）
-        new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
+        new_content = well_known_block + """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
 location ^~ /oauth2/ {
 """ + proto_detect_directive + """
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """;
@@ -5937,7 +6113,7 @@ OIDC_AUTH_FLOW_ALIASES = {
     "password_only": "password-only-browser",
 }
 
-def _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw):
+def _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw, allow_custom_schemes=False):
     """校验并规范化 OIDC 客户端的 Redirect URIs 与 Post-Logout Redirect URIs"""
     r_uris = set()
     origins = set()
@@ -5946,12 +6122,18 @@ def _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw):
         if not uri:
             continue
         parsed = urlparse(uri)
-        if (parsed.scheme not in ("http", "https") or not parsed.hostname or
-                parsed.username or parsed.password or parsed.fragment or
-                any(ch in uri for ch in ('\r', '\n', ' '))):
-            return None, None, None, f"回调地址格式非法: '{uri}'（必须以 http:// 或 https:// 开头）"
-        r_uris.add(uri)
-        origins.add(f"{parsed.scheme}://{parsed.netloc}")
+        if parsed.scheme in ("http", "https"):
+            if (not parsed.hostname or
+                    parsed.username or parsed.password or parsed.fragment or
+                    any(ch in uri for ch in ('\r', '\n', ' '))):
+                return None, None, None, f"回调地址格式非法: '{uri}'（必须以 http:// 或 https:// 开头）"
+            r_uris.add(uri)
+            origins.add(f"{parsed.scheme}://{parsed.netloc}")
+        elif allow_custom_schemes and _is_safe_native_redirect_uri(uri):
+            r_uris.add(uri)
+        else:
+            hint = "（支持 http://、https:// 或符合 RFC 8252 的原生自定义 Scheme）" if allow_custom_schemes else "（必须以 http:// 或 https:// 开头）"
+            return None, None, None, f"回调地址格式非法: '{uri}'{hint}"
 
     if not r_uris:
         return None, None, None, "请至少填写一个合法的回调地址 (Redirect URI)"
@@ -5968,14 +6150,20 @@ def _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw):
         if logout_uri == "+":
             return sorted(r_uris), sorted(origins), "+", None
         parsed_logout = urlparse(logout_uri)
-        logout_origin = f"{parsed_logout.scheme}://{parsed_logout.netloc}"
-        if (parsed_logout.scheme not in ("http", "https") or not parsed_logout.hostname or
-                parsed_logout.username or parsed_logout.password or
-                parsed_logout.fragment or logout_origin not in origins or
-                any(ch in logout_uri for ch in ('\r', '\n', ' '))):
+        if parsed_logout.scheme in ("http", "https"):
+            logout_origin = f"{parsed_logout.scheme}://{parsed_logout.netloc}"
+            if (not parsed_logout.hostname or
+                    parsed_logout.username or parsed_logout.password or
+                    parsed_logout.fragment or logout_origin not in origins or
+                    any(ch in logout_uri for ch in ('\r', '\n', ' '))):
+                return None, None, None, "退出回调必须是已登记回调地址所属来源下的合法 URL，或填 +"
+            if logout_uri not in logout_uris:
+                logout_uris.append(logout_uri)
+        elif allow_custom_schemes and _is_safe_native_redirect_uri(logout_uri) and logout_uri in r_uris:
+            if logout_uri not in logout_uris:
+                logout_uris.append(logout_uri)
+        else:
             return None, None, None, "退出回调必须是已登记回调地址所属来源下的合法 URL，或填 +"
-        if logout_uri not in logout_uris:
-            logout_uris.append(logout_uri)
 
     post_logout_attr = "##".join(logout_uris) if logout_uris else "+"
     return sorted(r_uris), sorted(origins), post_logout_attr, None
@@ -6049,7 +6237,7 @@ def api_list_oidc_clients():
         description = meta.get("description") or c.get("description") or ""
         attrs = c.get("attributes") if isinstance(c.get("attributes"), dict) else {}
 
-        # 是否为系统核心代理客户端
+        # 是否为系统核心代理/原生全局客户端
         is_system = cid in ALL_GLOBAL_SSO_CLIENTS
 
         result.append({
@@ -6083,6 +6271,7 @@ def api_create_oidc_client():
     post_logout_raw = request.form.get("post_logout_redirect_uris", "").strip()
     auth_method = request.form.get("auth_method", "hybrid").strip().lower()
     description = request.form.get("description", "").strip()
+    public_client = request.form.get("public_client", "false").strip().lower() in ("true", "1", "on", "yes")
 
     if not name:
         return jsonify({"success": False, "error": "请输入应用名称"}), 400
@@ -6107,7 +6296,9 @@ def api_create_oidc_client():
     if code == 200 and isinstance(existing, list) and len(existing) > 0:
         return jsonify({"success": False, "error": f"Client ID '{client_id}' 已存在，请更换"}), 400
 
-    unique_r_uris, web_origins, post_logout_attr, uri_err = _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw)
+    unique_r_uris, web_origins, post_logout_attr, uri_err = _parse_oidc_client_uris(
+        redirect_uris_raw, post_logout_raw, allow_custom_schemes=public_client
+    )
     if uri_err:
         return jsonify({"success": False, "error": uri_err}), 400
 
@@ -6115,24 +6306,26 @@ def api_create_oidc_client():
     if not flow_id:
         return jsonify({"success": False, "error": "未找到对应的 Keycloak 认证流；客户端未创建"}), 500
 
-    secret_val = generate_secret(32)
+    secret_val = "" if public_client else generate_secret(32)
+    client_attrs = {"post.logout.redirect.uris": post_logout_attr}
+    if public_client:
+        client_attrs["pkce.code.challenge.method"] = "S256"
 
     payload = {
         "clientId": client_id,
         "name": name,
         "description": description,
-        "secret": secret_val,
         "enabled": True,
-        "publicClient": False,
+        "publicClient": public_client,
         "protocol": "openid-connect",
         "standardFlowEnabled": True,
         "directAccessGrantsEnabled": False,
         "redirectUris": unique_r_uris,
         "webOrigins": web_origins,
-        "attributes": {
-            "post.logout.redirect.uris": post_logout_attr
-        }
+        "attributes": client_attrs
     }
+    if not public_client:
+        payload["secret"] = secret_val
     if flow_id:
         payload["authenticationFlowBindingOverrides"] = {"browser": flow_id}
 
@@ -6140,6 +6333,10 @@ def api_create_oidc_client():
     if c_code not in (200, 201, 204):
         return jsonify({"success": False, "error": c_err or "Keycloak 创建客户端失败"}), 500
 
+    if public_client:
+        created_list, cl_code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
+        if cl_code == 200 and isinstance(created_list, list) and created_list:
+            _ensure_client_audience_mapper(created_list[0].get("id"), client_id)
     now_iso = datetime.now().isoformat()
     def _add_meta(local_meta):
         local_meta[client_id] = {
@@ -6172,6 +6369,9 @@ def api_update_oidc_client(client_id):
 
     client_obj = clients_res[0]
     c_uuid = client_obj.get("id")
+    is_public = bool(client_obj.get("publicClient", False))
+    if "public_client" in request.form:
+        is_public = request.form.get("public_client", "").strip().lower() in ("true", "1", "on", "yes")
 
     name = request.form.get("name", "").strip() or client_obj.get("name", client_id)
     # 与创建接口同等的名称白名单校验（防 XSS）
@@ -6184,7 +6384,9 @@ def api_update_oidc_client(client_id):
         return jsonify({"success": False, "error": "认证方式无效"}), 400
     description = request.form.get("description", "").strip()
 
-    unique_r_uris, web_origins, post_logout_attr, uri_err = _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw)
+    unique_r_uris, web_origins, post_logout_attr, uri_err = _parse_oidc_client_uris(
+        redirect_uris_raw, post_logout_raw, allow_custom_schemes=is_public
+    )
     if uri_err:
         return jsonify({"success": False, "error": uri_err}), 400
 
@@ -6194,11 +6396,14 @@ def api_update_oidc_client(client_id):
 
     client_obj["name"] = name
     client_obj["description"] = description
+    client_obj["publicClient"] = is_public
     client_obj["redirectUris"] = unique_r_uris
     client_obj["webOrigins"] = web_origins
     client_obj["directAccessGrantsEnabled"] = False
     attrs = client_obj.get("attributes", {}) or {}
     attrs["post.logout.redirect.uris"] = post_logout_attr
+    if is_public:
+        attrs["pkce.code.challenge.method"] = "S256"
     client_obj["attributes"] = attrs
     if flow_id:
         client_obj["authenticationFlowBindingOverrides"] = {"browser": flow_id}
@@ -6206,6 +6411,8 @@ def api_update_oidc_client(client_id):
     u_res, u_code, u_err = call_keycloak_api(f"clients/{c_uuid}", "PUT", json_data=client_obj)
     if u_code not in (200, 204):
         return jsonify({"success": False, "error": u_err or "更新 Keycloak 客户端失败"}), 500
+    if is_public:
+        _ensure_client_audience_mapper(c_uuid, client_id)
 
     def _upd_meta(local_meta):
         if client_id not in local_meta:

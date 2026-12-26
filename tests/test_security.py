@@ -1204,5 +1204,155 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 f"index.html should not duplicate global function {fn}"
             )
 
+    def test_native_public_oidc_and_discovery_support(self):
+        """验证通用原生客户端能力: RFC 8252 自定义 Scheme、Public PKCE、JWT Bearer 参数与 .well-known 发现端点"""
+        import tempfile
+        from unittest.mock import patch
+        import app as kam_app
+
+        # 1. RFC 8252 自定义回调 Scheme 校验
+        self.assertTrue(kam_app._is_safe_native_redirect_uri("keycloak-auth-native://auth/callback"))
+        self.assertTrue(kam_app._is_safe_native_redirect_uri("com.example.app://oauth/cb"))
+        self.assertFalse(kam_app._is_safe_native_redirect_uri("javascript://alert(1)"))
+        self.assertFalse(kam_app._is_safe_native_redirect_uri("data://text/html,hi"))
+        self.assertFalse(kam_app._is_safe_native_redirect_uri("file:///etc/passwd"))
+        self.assertFalse(kam_app._is_safe_native_redirect_uri("myapp://cb/*"))
+        self.assertFalse(kam_app._is_safe_native_redirect_uri("https://example.com/cb"))
+
+        uris, origins, logout_attr, err = kam_app._parse_oidc_client_uris(
+            "com.example.app://auth/callback", "+", allow_custom_schemes=True
+        )
+        self.assertIsNone(err)
+        self.assertEqual(uris, ["com.example.app://auth/callback"])
+        self.assertEqual(origins, [])
+        self.assertEqual(logout_attr, "+")
+
+        _, _, _, err_disallowed = kam_app._parse_oidc_client_uris(
+            "com.example.app://auth/callback", "+", allow_custom_schemes=False
+        )
+        self.assertIsNotNone(err_disallowed)
+
+        # 2. 验证 oauth2-proxy --env-file 携带 SKIP_JWT_BEARER_TOKENS 与 EXTRA_JWT_ISSUERS
+        captured_env_text = []
+
+        def fake_run_cmd(args):
+            if args[:2] == ["docker", "inspect"]:
+                return 1, "", "not found"
+            if args[:2] == ["docker", "run"] and "--env-file" in args:
+                ef = args[args.index("--env-file") + 1]
+                with open(ef, "r", encoding="utf-8") as f:
+                    captured_env_text.append(f.read())
+            return 0, "cid", ""
+
+        with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", "https://sso.example.com")), \
+             patch.object(kam_app, "run_cmd_args", side_effect=fake_run_cmd), \
+             patch("socket.create_connection"):
+            ok, err_msg = kam_app._ensure_single_sso_container(
+                container_name="oauth2-proxy-passkey-sso",
+                client_id="global-sso-passkey",
+                client_secret="sec",
+                port=4181,
+                cookie_secret="csec",
+                cookie_domains_str=".example.com",
+                safe_whitelist=".example.com",
+                cookie_secure=True,
+                extra_jwt_audiences=["global-native-passkey"],
+            )
+            self.assertTrue(ok, err_msg)
+            self.assertTrue(captured_env_text)
+            self.assertIn("OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS=true", captured_env_text[0])
+            self.assertIn(
+                "OAUTH2_PROXY_EXTRA_JWT_ISSUERS=https://sso.example.com/realms/master=global-native-passkey",
+                captured_env_text[0],
+            )
+
+        # 3. 验证 OpenResty 配置生成公开的 /.well-known/auth-client.json（纯 Passkey 站点映射 global-native-passkey）
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf_path = os.path.join(tmpdir, "root.conf")
+            fake_data = {
+                "app.example.com": {
+                    "allow_passkey": True,
+                    "allow_password": False,
+                    "auth_enabled": True,
+                    "proxy_enabled": True,
+                }
+            }
+            with patch.object(kam_app, "get_proxy_conf_path", return_value=conf_path), \
+                 patch.object(kam_app, "load_data", return_value=fake_data), \
+                 patch.object(kam_app, "get_allowed_users_for_domain", return_value=(True, [])), \
+                 patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", "https://sso.example.com")):
+                written = kam_app.update_nginx_config(
+                    domain="app.example.com",
+                    oauth_port=4181,
+                    target_host="127.0.0.1",
+                    target_port=8080,
+                    auth_enabled=True,
+                    proxy_enabled=True,
+                    reload_nginx=False,
+                )
+            self.assertIsNotNone(written)
+            self.assertIn("location = /.well-known/auth-client.json", written)
+            m = re.search(r"return 200 '(\{[^']+\})';", written)
+            self.assertIsNotNone(m)
+            meta = json.loads(m.group(1))
+            self.assertEqual(meta["issuer"], "https://sso.example.com/realms/master")
+            self.assertEqual(meta["client_id"], "global-native-passkey")
+            self.assertEqual(meta["auth_mode"], "passkey_only")
+            self.assertEqual(meta["pkce"], "S256")
+            self.assertEqual(meta["redirect_uri"], kam_app.DEFAULT_NATIVE_REDIRECT_URI)
+            self.assertNotIn("secret", json.dumps(meta).lower())
+
+        # 4. 验证创建 Public PKCE OIDC 客户端并自动挂载 audience mapper
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_file = os.path.join(tmpdir, "oidc_clients.json")
+            created_clients = []
+            created_mappers = []
+            flows = [{"id": "flow-pk", "alias": "passkey-only-browser"}]
+
+            def fake_call_kc(endpoint, method="GET", json_data=None, params=None):
+                if endpoint == "authentication/flows" and method == "GET":
+                    return flows, 200, ""
+                if endpoint == "clients" and method == "GET":
+                    cid = (params or {}).get("clientId")
+                    return [c for c in created_clients if c.get("clientId") == cid], 200, ""
+                if endpoint == "clients" and method == "POST":
+                    obj = dict(json_data)
+                    obj["id"] = "uuid-native-1"
+                    created_clients.append(obj)
+                    return {"id": "uuid-native-1"}, 201, ""
+                if endpoint.endswith("/protocol-mappers/models") and method == "GET":
+                    return [], 200, ""
+                if endpoint.endswith("/protocol-mappers/models") and method == "POST":
+                    created_mappers.append(json_data)
+                    return {}, 201, ""
+                return {}, 200, ""
+
+            client = kam_app.app.test_client()
+            with patch.object(kam_app, "OIDC_CLIENTS_FILE", meta_file), \
+                 patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+                 patch.object(kam_app, "call_keycloak_api", side_effect=fake_call_kc):
+                with client.session_transaction() as sess:
+                    sess["logged_in"] = True
+                    sess["user"] = kam_app.ADMIN_USERNAME
+                    sess["csrf_token"] = "tok"
+                res = client.post("/api/oidc/clients", data={
+                    "_csrf_token": "tok",
+                    "name": "Mobile Native",
+                    "client_id": "mobile-native",
+                    "auth_method": "passkey_only",
+                    "public_client": "true",
+                    "redirect_uris": "com.example.mobile://auth/callback",
+                    "post_logout_redirect_uris": "+",
+                })
+                self.assertEqual(res.status_code, 200)
+                body = json.loads(res.get_data(as_text=True))
+                self.assertTrue(body["success"])
+                self.assertEqual(body["client_secret"], "")
+                self.assertTrue(created_clients[0]["publicClient"])
+                self.assertEqual(created_clients[0]["attributes"]["pkce.code.challenge.method"], "S256")
+                self.assertEqual(len(created_mappers), 1)
+                self.assertEqual(created_mappers[0]["protocolMapper"], "oidc-audience-mapper")
+                self.assertEqual(created_mappers[0]["config"]["included.client.audience"], "mobile-native")
+
 if __name__ == '__main__':
     unittest.main()
