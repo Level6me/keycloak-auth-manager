@@ -2360,6 +2360,61 @@ def _atomic_write_text_file(file_path, content, mode=0o644):
             except OSError:
                 pass
 
+def _render_bypass_locations(bypass_paths, target_upstream):
+    """生成站点白名单免认证 location 块（严格校验路径防注入，且 100% 兼容 1Panel Go Nginx Parser）"""
+    if not isinstance(bypass_paths, list) or not bypass_paths:
+        return ""
+    blocks = []
+    seen = set()
+    for item in bypass_paths:
+        if isinstance(item, str):
+            raw_path = item.strip()
+            pass_req_body = True
+            buffering = True
+            read_timeout = None
+        elif isinstance(item, dict):
+            raw_path = str(item.get("path", "")).strip()
+            pass_req_body = item.get("pass_request_body", True) is not False
+            buffering = item.get("buffering", True) is not False
+            read_timeout = item.get("read_timeout")
+        else:
+            continue
+
+        if not raw_path or raw_path == "/" or raw_path.startswith("/oauth2"):
+            continue
+        if not re.match(r'^/[A-Za-z0-9._/\-]+$', raw_path) or ".." in raw_path:
+            continue
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+
+        lines = [
+            f"# 免认证反代路径 ({raw_path})",
+            f"location ^~ {raw_path} {{",
+            "    auth_request off;",
+            f"    proxy_pass http://{target_upstream};",
+            "    proxy_set_header Host $host;",
+            "    proxy_set_header X-Real-IP $remote_addr;",
+            "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            "    proxy_set_header X-Forwarded-Proto $scheme;",
+            "    proxy_http_version 1.1;",
+        ]
+        if not pass_req_body:
+            lines.append("    proxy_pass_request_body off;")
+            lines.append("    proxy_set_header Content-Length 0;")
+        if not buffering:
+            lines.append("    proxy_buffering off;")
+        if read_timeout is not None:
+            try:
+                rt = int(read_timeout)
+                if 10 <= rt <= 3600:
+                    lines.append(f"    proxy_read_timeout {rt}s;")
+            except (ValueError, TypeError):
+                pass
+        lines.append("}")
+        blocks.append("\n".join(lines))
+    return ("\n\n".join(blocks) + "\n\n") if blocks else ""
+
 def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=True, users_data=None, admin_role_users=None):
     proxy_conf = get_proxy_conf_path(domain)
     if not proxy_conf:
@@ -2615,6 +2670,7 @@ end
 """
 
         proto_detect_directive = f"    set_by_lua_file $real_proto {lua_container_dir}/real_proto.lua;"
+        bypass_locations_block = _render_bypass_locations(site_info.get('bypass_paths'), target_upstream)
 
         # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令且避免空双引号字面量，100% 兼容 1Panel Go Nginx Parser）
         new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
@@ -2670,7 +2726,7 @@ location @auth_error {
     content_by_lua_file """ + lua_container_dir + """/auth_error.lua;
 }
 
-# 主内容 - 需要 SSO 认证 (支持全站 Passkey 免密)
+""" + bypass_locations_block + """# 主内容 - 需要 SSO 认证 (支持全站 Passkey 免密)
 location ^~ / {
 """ + proto_detect_directive + """
     rewrite_by_lua_file """ + lua_container_dir + """/clear_auth_headers.lua;

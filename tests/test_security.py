@@ -981,5 +981,38 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertEqual(saved_d["build.example.com"]["target_host"], "10.0.0.2")
                     self.assertEqual(saved_d["build.example.com"]["target_port"], 9090)
 
+            # 7. 验证站点 bypass_paths 免认证路径生成（如 /m/ 与 /ota-file/）且拒绝根路径/oauth2/注入字符
+            with tempfile.TemporaryDirectory() as tmpdir:
+                conf_file = os.path.join(tmpdir, "root.conf")
+                site_cfg = {
+                    "build.example.com": {
+                        "allow_passkey": True,
+                        "allow_password": False,
+                        "bypass_paths": [
+                            {"path": "/m/", "pass_request_body": False},
+                            {"path": "/ota-file/", "buffering": False, "read_timeout": 600},
+                            "/",
+                            "/oauth2/evil",
+                            "/bad;return 200;"
+                        ]
+                    }
+                }
+                with patch.object(kam_app, "get_proxy_conf_path", return_value=conf_file), \
+                     patch.object(kam_app, "load_data", return_value=site_cfg), \
+                     patch.object(kam_app, "get_allowed_users_for_domain", return_value=(True, ["*"])), \
+                     patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
+                     patch.object(kam_app, "reload_openresty", return_value=True):
+                    bp_conf = kam_app.update_nginx_config("build.example.com", 4181, "127.0.0.1", 25535, True, True)
+                    self.assertIn("location ^~ /m/ {", bp_conf)
+                    self.assertIn("location ^~ /ota-file/ {", bp_conf)
+                    self.assertIn("auth_request off;", bp_conf)
+                    self.assertIn("proxy_pass http://127.0.0.1:25535;", bp_conf)
+                    self.assertIn("proxy_buffering off;", bp_conf)
+                    self.assertIn("proxy_read_timeout 600s;", bp_conf)
+                    self.assertNotIn("location ^~ /oauth2/evil", bp_conf)
+                    self.assertNotIn("/bad;return 200;", bp_conf)
+                    self.assertNotIn("_by_lua_block", bp_conf)
+                    self.assertNotIn('""', bp_conf)
+
 if __name__ == '__main__':
     unittest.main()
