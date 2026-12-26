@@ -361,11 +361,20 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     sess["user"] = "admin"
                     sess["csrf_token"] = "tok-apple"
 
-                resp_get = client.get("/settings")
-                self.assertEqual(resp_get.status_code, 200)
-                body = resp_get.get_data(as_text=True)
-                self.assertIn('value="A1B2C3D4E5"', body)
-                self.assertIn('value="com.example.old"', body)
+                with patch.object(kam_app, "ADMIN_PASSWORD", "test-pass"):
+                    resp_get = client.get("/settings")
+                    self.assertEqual(resp_get.status_code, 200)
+                    body = resp_get.get_data(as_text=True)
+                    self.assertIn('value="A1B2C3D4E5"', body)
+                    self.assertIn('value="com.example.old"', body)
+
+                    # 同时验证首页 SPA 的 #p-settings 也能正确回显 Apple Team ID 与 Bundle ID
+                    resp_home = client.get("/")
+                    self.assertEqual(resp_home.status_code, 200)
+                    home_body = resp_home.get_data(as_text=True)
+                    self.assertIn('id="set_apple_team_id"', home_body)
+                    self.assertIn('value="A1B2C3D4E5"', home_body)
+                    self.assertIn('value="com.example.old"', home_body)
 
                 # 2. 保存新的 Team ID（小写自动转大写）与 Bundle ID，触发 AASA 写入
                 with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://sso.example.com")), \

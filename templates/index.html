@@ -437,6 +437,31 @@
             </div>
         </div>
 
+        <div class="card" style="max-width: 760px; margin: 0 auto 20px auto;">
+            <div class="card-header">
+                <span class="card-title">🍎 Apple 原生 Passkey 配置 (Associated Domains)</span>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 10px;">
+                <div>
+                    <label class="form-label">Apple Team ID (10位开发者标识)</label>
+                    <input type="text" class="input-box" id="set_apple_team_id" value="{{ apple_team_id or '' }}" maxlength="10" placeholder="例如: A1B2C3D4E5" style="text-transform: uppercase;" oninput="updateIndexAppleAppIdPreview()">
+                    <div class="form-hint">Xcode 签名证书或 Apple Developer 账号中的 10 位 Team ID</div>
+                </div>
+                <div>
+                    <label class="form-label">iOS Bundle ID (应用包名)</label>
+                    <input type="text" class="input-box" id="set_apple_bundle_id" value="{{ apple_bundle_id or '' }}" placeholder="例如: com.example.app" oninput="updateIndexAppleAppIdPreview()">
+                    <div class="form-hint">原生 iOS App 的 Bundle Identifier</div>
+                </div>
+            </div>
+            <div class="form-hint" id="set_apple_app_id_preview">
+                {% if apple_team_id and apple_bundle_id %}
+                当前合并后的 Apple App ID：<code>{{ apple_team_id }}.{{ apple_bundle_id }}</code>（保存后自动同步 AASA，且新增域名开启 Apple Passkey 时默认复用）
+                {% else %}
+                留空表示暂不配置默认 iOS App；同时填写 Team ID 与 Bundle ID 保存后，将自动同步 <code>/.well-known/apple-app-site-association</code> 并在域名开启 Apple Passkey 时默认复用。
+                {% endif %}
+            </div>
+        </div>
+
         <div style="max-width: 760px; margin: 0 auto 30px auto;">
             <button type="button" onclick="saveSettingsAjax()" class="btn w-full" style="padding: 12px; font-size: 14px;">
                 💾 异步保存全局配置
@@ -2133,6 +2158,27 @@ function toggleSSLDNSSection(val) {
 }
 
 // --- Page 4: Save Settings AJAX ---
+function updateIndexAppleAppIdPreview() {
+    const teamEl = document.getElementById('set_apple_team_id');
+    const bundleEl = document.getElementById('set_apple_bundle_id');
+    const previewEl = document.getElementById('set_apple_app_id_preview');
+    if (!teamEl || !bundleEl || !previewEl) return;
+    const t = (teamEl.value || '').trim().toUpperCase();
+    const b = (bundleEl.value || '').trim();
+    previewEl.textContent = '';
+    if (t && b) {
+        previewEl.appendChild(document.createTextNode('当前合并后的 Apple App ID：'));
+        const code = document.createElement('code');
+        code.textContent = t + '.' + b;
+        previewEl.appendChild(code);
+        previewEl.appendChild(document.createTextNode('（保存后自动同步 AASA，且新增域名开启 Apple Passkey 时默认复用）'));
+    } else if (t || b) {
+        previewEl.textContent = '⚠️ Team ID 与 Bundle ID 需要同时填写，或同时留空以清空配置。';
+    } else {
+        previewEl.textContent = '留空表示暂不配置默认 iOS App；同时填写 Team ID 与 Bundle ID 保存后，将自动同步 AASA 并在域名开启 Apple Passkey 时默认复用。';
+    }
+}
+
 async function saveSettingsAjax() {
     const formData = new FormData();
     formData.append('web_port', document.getElementById('set_web_port').value);
@@ -2153,6 +2199,11 @@ async function saveSettingsAjax() {
     formData.append('cloudflare_server_ip', document.getElementById('set_cloudflare_server_ip').value);
     formData.append('has_cloudflare_proxied_field', '1');
     formData.append('cloudflare_proxied', document.getElementById('set_cloudflare_proxied').checked ? 'true' : 'false');
+
+    const appleTeamEl = document.getElementById('set_apple_team_id');
+    const appleBundleEl = document.getElementById('set_apple_bundle_id');
+    if (appleTeamEl) formData.append('apple_team_id', appleTeamEl.value.trim().toUpperCase());
+    if (appleBundleEl) formData.append('apple_bundle_id', appleBundleEl.value.trim());
 
     formData.append('_csrf_token', getCsrfToken());
 

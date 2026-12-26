@@ -4143,7 +4143,14 @@ def index():
                                   if k not in ('client_secret', 'cookie_secret', 'nginx_config')}
         else:
             safe_auths[domain] = auth
-    return render_template('index.html', auths=safe_auths, config=cfg)
+    apple_team_id, apple_bundle_id = _extract_primary_apple_app(cfg)
+    return render_template(
+        'index.html',
+        auths=safe_auths,
+        config=cfg,
+        apple_team_id=apple_team_id,
+        apple_bundle_id=apple_bundle_id,
+    )
 
 @app.route('/add')
 def add_page():
