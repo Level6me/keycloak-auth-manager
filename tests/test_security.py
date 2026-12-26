@@ -1049,5 +1049,97 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertEqual(kam_app.load_data()["app.example.com"]["bypass_paths"], valid_bp)
                     mock_upd.assert_called_once()
 
+    def test_persistent_session_custom_ttl_redis_store_and_idempotent_sso(self):
+        """验证持久化 Flask 会话、自定义免登录天数 (1~365)、Redis Session Store 注入与配置未变跳过重建"""
+        import tempfile
+        import app as kam_app
+        from unittest.mock import patch
+        from datetime import timedelta
+
+        client = kam_app.app.test_client()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = os.path.join(tmpdir, "config.json")
+            with open(tmp_cfg, "w", encoding="utf-8") as cf:
+                json.dump({"web_port": 8088, "session_ttl_days": 14}, cf)
+
+            with patch.object(kam_app, "CONFIG_FILE", tmp_cfg), \
+                 patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+                 patch.object(kam_app, "ADMIN_USERNAME", "admin"):
+                kam_app.load_config()
+                self.assertEqual(kam_app.SESSION_TTL_DAYS, 14)
+                self.assertEqual(kam_app.app.permanent_session_lifetime, timedelta(days=14))
+
+                # 1. 登录响应下发的 session 与 csrf_token Cookie 均须具备持久过期属性 (Expires/Max-Age)
+                res_login = client.post("/login", data={"username": "admin", "password": "StrongPass!23"})
+                self.assertEqual(res_login.status_code, 302)
+                set_cookies = res_login.headers.getlist("Set-Cookie")
+                sess_ck = next((c for c in set_cookies if c.startswith("session=")), "")
+                csrf_ck = next((c for c in set_cookies if c.startswith("csrf_token=")), "")
+                self.assertTrue("Expires=" in sess_ck or "Max-Age=" in sess_ck, sess_ck)
+                self.assertTrue("Max-Age=" in csrf_ck or "Expires=" in csrf_ck, csrf_ck)
+
+                # 2. 通过 /api/settings 自定义修改免登录天数为 60 天，且拒绝越界值 0 / 500
+                with client.session_transaction() as sess:
+                    sess["logged_in"] = True
+                    sess["user"] = "admin"
+                    sess["csrf_token"] = "tok"
+
+                r_bad = client.post("/api/settings", data={"session_ttl_days": "500", "_csrf_token": "tok"})
+                self.assertEqual(r_bad.status_code, 400)
+
+                r_ok = client.post("/api/settings", data={"session_ttl_days": "60", "_csrf_token": "tok"})
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(kam_app.SESSION_TTL_DAYS, 60)
+                self.assertEqual(kam_app.app.permanent_session_lifetime, timedelta(days=60))
+
+                # 3. 验证 _ensure_single_sso_container 正确写入 Redis Session Store + 自定义 COOKIE_EXPIRE，且配置无变化时跳过重建
+                captured_envs = []
+                captured_hash = []
+                def fake_run(args, input_text=None):
+                    if args[:3] == ["docker", "inspect", "--format"]:
+                        if "{{.State.Running}}" in args[3]:
+                            if captured_hash:
+                                return 0, f"true|{captured_hash[0]}", ""
+                            return 1, "", ""
+                        return 1, "", ""
+                    if args[:2] == ["docker", "run"]:
+                        for i, a in enumerate(args):
+                            if a == "--label" and args[i + 1].startswith("kam.config.hash="):
+                                captured_hash.append(args[i + 1].split("=", 1)[1])
+                            if a == "--env-file":
+                                with open(args[i + 1], "r", encoding="utf-8") as ef:
+                                    captured_envs.append(ef.read())
+                        return 0, "cid", ""
+                    return 0, "", ""
+
+                import socket as _sock
+                class _DummyConn:
+                    def __enter__(self): return self
+                    def __exit__(self, *a): pass
+
+                with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
+                     patch.object(kam_app, "run_cmd_args", side_effect=fake_run), \
+                     patch.object(_sock, "create_connection", return_value=_DummyConn()):
+                    ok1, err1 = kam_app._ensure_single_sso_container(
+                        "oauth2-proxy-sso", "global-sso", "sec", 4180, "csec", ".example.com", "*.example.com",
+                        cookie_secure=True, session_ttl_days=14,
+                        redis_url="redis://127.0.0.1:6389", redis_password="rpwd"
+                    )
+                    self.assertTrue(ok1, err1)
+                    self.assertEqual(len(captured_envs), 1)
+                    self.assertIn("OAUTH2_PROXY_SESSION_STORE_TYPE=redis", captured_envs[0])
+                    self.assertIn("OAUTH2_PROXY_REDIS_CONNECTION_URL=redis://127.0.0.1:6389", captured_envs[0])
+                    self.assertIn("OAUTH2_PROXY_COOKIE_EXPIRE=336h", captured_envs[0])
+                    self.assertIn("OAUTH2_PROXY_COOKIE_REFRESH=6h", captured_envs[0])
+
+                    # 第二次相同配置调用 -> 哈希命中，跳过重建（captured_envs 仍为 1）
+                    ok2, err2 = kam_app._ensure_single_sso_container(
+                        "oauth2-proxy-sso", "global-sso", "sec", 4180, "csec", ".example.com", "*.example.com",
+                        cookie_secure=True, session_ttl_days=14,
+                        redis_url="redis://127.0.0.1:6389", redis_password="rpwd"
+                    )
+                    self.assertTrue(ok2, err2)
+                    self.assertEqual(len(captured_envs), 1)
+
 if __name__ == '__main__':
     unittest.main()

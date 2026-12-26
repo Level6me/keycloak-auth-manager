@@ -3,7 +3,7 @@ import os, sys, json, subprocess, secrets, string, time, re, hashlib, hmac, requ
 import concurrent.futures
 from flask import Flask, render_template, request, redirect, url_for, flash, Response, stream_with_context, send_from_directory, session, jsonify
 from flask.sessions import SecureCookieSessionInterface
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlparse, quote
 from collections import defaultdict
 import shlex
@@ -96,6 +96,9 @@ WEB_PORT = 8088
 CLOUDFLARE_API_TOKEN = ""
 CLOUDFLARE_SERVER_IP = ""
 CLOUDFLARE_PROXIED = False
+SESSION_TTL_DAYS = 30
+SSO_REDIS_CONTAINER = "oauth2-proxy-redis"
+SSO_REDIS_PORT = 6389
 
 _CACHED_PUBLIC_IP = None
 _CACHED_PUBLIC_IP_TIME = 0
@@ -351,6 +354,7 @@ def load_config():
     global ADMIN_USERNAME, ADMIN_PASSWORD
     global WEB_PORT, ONEPANEL_API_KEY, ONEPANEL_PORT
     global CLOUDFLARE_API_TOKEN, CLOUDFLARE_SERVER_IP, CLOUDFLARE_PROXIED, TRUSTED_PROXIES
+    global SESSION_TTL_DAYS, SSO_REDIS_PORT
     try:
         if not os.path.exists(CONFIG_FILE):
             return
@@ -418,6 +422,18 @@ def load_config():
         kc_container = cfg.get("keycloak_container", "keycloak")
         web_port = cfg.get("web_port", 8088)
         onepanel_port = cfg.get("onepanel_port", 40455)
+        try:
+            ttl_days = int(cfg.get("session_ttl_days", 30))
+            if not (1 <= ttl_days <= 365):
+                ttl_days = 30
+        except (ValueError, TypeError):
+            ttl_days = 30
+        try:
+            redis_port = int(cfg.get("sso_redis_port", 6389))
+            if not (1 <= redis_port <= 65535):
+                redis_port = 6389
+        except (ValueError, TypeError):
+            redis_port = 6389
 
         with _data_lock:
             KEYCLOAK_PASSWORD = kc_password
@@ -433,6 +449,10 @@ def load_config():
             KEYCLOAK_CONTAINER = kc_container
             WEB_PORT = web_port
             ONEPANEL_PORT = onepanel_port
+            SESSION_TTL_DAYS = ttl_days
+            SSO_REDIS_PORT = redis_port
+            if 'app' in globals() and globals()['app'] is not None:
+                globals()['app'].permanent_session_lifetime = timedelta(days=ttl_days)
             if need_rewrite:
                 atomic_write_json(CONFIG_FILE, cfg)
 
@@ -445,6 +465,7 @@ load_config()
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 限制最大上传体积 32MB，防止超大请求体耗尽内存
+app.permanent_session_lifetime = timedelta(days=SESSION_TTL_DAYS)
 
 def _is_request_https():
     """判断当前请求是否运行在 HTTPS / TLS 之下（兼容多级反向代理 X-Forwarded-Proto: https, http）"""
@@ -488,7 +509,8 @@ def set_csrf_cookie(response):
         cookie_kwargs = {
             'httponly': False,
             'secure': is_https,
-            'path': '/'
+            'path': '/',
+            'max_age': int(SESSION_TTL_DAYS) * 86400
         }
         try:
             response.set_cookie(
@@ -542,6 +564,8 @@ def check_auth():
 
     # 检查 session 登录态
     if session.get('logged_in') and session.get('user') == ADMIN_USERNAME:
+        if not session.permanent:
+            session.permanent = True
         # ─── 漏洞#9 修复：POST 写操作强制校验 CSRF token ───
         if request.method in ('POST', 'PUT', 'DELETE', 'PATCH'):
             session_token = session.get('csrf_token', '')
@@ -689,6 +713,7 @@ def api_init_password():
         atomic_write_json(CONFIG_FILE, cfg)
         load_config()
 
+    session.permanent = True
     session['logged_in'] = True
     session['user'] = ADMIN_USERNAME
     session['csrf_token'] = secrets.token_hex(32)
@@ -713,6 +738,7 @@ def login_page():
         user_matched = hmac.compare_digest(user, ADMIN_USERNAME) or (bool(KEYCLOAK_ADMIN) and hmac.compare_digest(user, KEYCLOAK_ADMIN))
         if ADMIN_PASSWORD and user_matched and hmac.compare_digest(pwd, ADMIN_PASSWORD):
             _reset_fail(client_ip)
+            session.permanent = True
             session['logged_in'] = True
             session['user'] = ADMIN_USERNAME
             # 生成会话级 CSRF token
@@ -1802,10 +1828,202 @@ def _ensure_specific_sso_client(client_id, flow_id, secret_cfg_key, target_domai
     return True, "", client_secret
 
 
-def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True):
-    """启动或重载指定的 oauth2-proxy 常驻代理容器服务（串行加锁、按客户端隔离 Cookie 名、--env-file 防密码泄露）"""
+def _sync_keycloak_session_timeouts(ttl_days):
+    """同步 Keycloak master Realm 的会话空闲/最长生命周期与自定义免登录天数一致，避免 30 分钟空闲被踢下线"""
+    try:
+        days = max(1, min(365, int(ttl_days or 30)))
+    except (ValueError, TypeError):
+        days = 30
+    ttl_sec = days * 86400
+    max_sec = max(ttl_sec, 30 * 86400)
+    try:
+        realm, code, err = call_keycloak_api("")
+        if code != 200 or not isinstance(realm, dict):
+            return False
+        desired = {
+            "ssoSessionIdleTimeout": ttl_sec,
+            "ssoSessionMaxLifespan": max_sec,
+            "ssoSessionIdleTimeoutRememberMe": ttl_sec,
+            "ssoSessionMaxLifespanRememberMe": max_sec,
+            "accessTokenLifespan": max(int(realm.get("accessTokenLifespan") or 0), 1800),
+            "rememberMe": True,
+        }
+        changed = any(realm.get(k) != v for k, v in desired.items())
+        if not changed:
+            return True
+        payload = dict(realm)
+        payload.update(desired)
+        _, p_code, p_err = call_keycloak_api("", "PUT", json_data=payload)
+        if p_code in (200, 204):
+            log(f"Keycloak 会话有效期已同步为 {days} 天 (idle={ttl_sec}s, accessToken={desired['accessTokenLifespan']}s)")
+            return True
+        log(f"同步 Keycloak 会话有效期提示 (HTTP {p_code}): {p_err}")
+    except Exception as e:
+        log(f"同步 Keycloak 会话有效期异常: {e}")
+    return False
+
+
+def _ping_sso_redis(port, password, timeout=1.5):
+    """使用原生 RESP 协议校验本机 Redis 鉴权与存活状态（零第三方依赖）"""
+    import socket as _socket
+    try:
+        with _socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            if password:
+                pwd_b = password.encode("utf-8")
+                cmd = b"*2\r\n$4\r\nAUTH\r\n$" + str(len(pwd_b)).encode("ascii") + b"\r\n" + pwd_b + b"\r\n"
+                sock.sendall(cmd)
+                if not sock.recv(128).startswith(b"+OK"):
+                    return False
+            sock.sendall(b"*1\r\n$4\r\nPING\r\n")
+            return sock.recv(128).startswith(b"+PONG")
+    except OSError:
+        return False
+
+
+def _ensure_sso_redis_container():
+    """启动或复用轻量本机 Redis 作为 oauth2-proxy Session Store，将 4KB+ 分片 Cookie 压缩为 ~120B 单片 ID。
+    失败时返回 (None, None) 优雅降级为 Cookie 模式，不阻断业务启动。
+    """
+    if _in_test_env():
+        return None, None
+    try:
+        with _data_lock:
+            cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
+            redis_pwd = cfg.get("global_sso_redis_password")
+            if redis_pwd:
+                redis_pwd = decrypt_val(redis_pwd, fallback_empty=True)
+            if not redis_pwd:
+                redis_pwd = secrets.token_hex(24)
+                cfg["global_sso_redis_password"] = encrypt_val(redis_pwd)
+                atomic_write_json(CONFIG_FILE, cfg)
+    except Exception as e:
+        log(f"读取 SSO Redis 凭据失败，降级使用 Cookie 会话存储: {e}")
+        return None, None
+
+    redis_port = int(SSO_REDIS_PORT or 6389)
+    redis_url = f"redis://127.0.0.1:{redis_port}"
+
+    # 已运行且鉴权通过：直接复用，绝不重启（零会话丢失）
+    if _ping_sso_redis(redis_port, redis_pwd):
+        return redis_url, redis_pwd
+
+    # 检查是否存在已停止的旧容器
+    run_cmd_args(["docker", "rm", "-f", SSO_REDIS_CONTAINER])
+
+    env_file_path = None
+    try:
+        env_dir = os.path.dirname(CONFIG_FILE) if os.path.isdir(os.path.dirname(CONFIG_FILE)) else "/tmp"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=env_dir, prefix=".sso-redis-env-", delete=False) as ef:
+            env_file_path = ef.name
+            ef.write(f"SSO_REDIS_PORT={redis_port}\nSSO_REDIS_PASSWORD={redis_pwd}\n")
+            ef.flush()
+        os.chmod(env_file_path, 0o600)
+
+        boot_cmd = (
+            'umask 077 && '
+            'printf "bind 127.0.0.1\\nport %s\\nappendonly no\\nsave \\"\\"\\n'
+            'maxmemory 32mb\\nmaxmemory-policy allkeys-lru\\nrequirepass %s\\n" '
+            '"$SSO_REDIS_PORT" "$SSO_REDIS_PASSWORD" > /tmp/sso-redis.conf && '
+            'exec redis-server /tmp/sso-redis.conf'
+        )
+        rc, _, err_out = run_cmd_args([
+            "docker", "run", "-d",
+            "--name", SSO_REDIS_CONTAINER,
+            "--restart", "always",
+            "--network", "host",
+            "--env-file", env_file_path,
+            "redis:7-alpine",
+            "sh", "-c", boot_cmd
+        ])
+    finally:
+        if env_file_path and os.path.exists(env_file_path):
+            try:
+                os.unlink(env_file_path)
+            except OSError:
+                pass
+
+    if rc != 0:
+        log(f"启动轻量 SSO Redis 容器失败，降级使用 Cookie 存储: {err_out.strip()[:160]}")
+        return None, None
+
+    for _ in range(10):
+        if _ping_sso_redis(redis_port, redis_pwd):
+            log(f"轻量 SSO Redis 会话存储已就绪 (127.0.0.1:{redis_port}, 32MB LRU)")
+            return redis_url, redis_pwd
+        time.sleep(0.5)
+
+    log("轻量 SSO Redis 启动后未就绪，降级使用 Cookie 存储")
+    return None, None
+
+
+def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True, session_ttl_days=None, redis_url=None, redis_password=None):
+    """启动或重载指定的 oauth2-proxy 常驻代理容器服务（支持 Redis Session Store、自定义免登录天数、配置哈希幂等防无变更重建）"""
     with _sso_container_lock:
         _, _, kc_issuer_base = get_keycloak_admin_credentials()
+        try:
+            ttl_days = max(1, min(365, int(session_ttl_days if session_ttl_days is not None else SESSION_TTL_DAYS)))
+        except (ValueError, TypeError):
+            ttl_days = 30
+        cookie_expire_str = f"{ttl_days * 24}h"
+        cookie_refresh_str = "2h" if ttl_days <= 1 else "6h"
+
+        # 核心修复 #01 / #07：为 4180 (global-sso)、4181 (global-sso-passkey)、4182 (global-sso-password) 物理隔离 Cookie 名称
+        if client_id == GLOBAL_PASSKEY_SSO_CLIENT_ID:
+            cookie_name = "_auth_sso_pk"
+        elif client_id == GLOBAL_PASSWORD_SSO_CLIENT_ID:
+            cookie_name = "_auth_sso_pw"
+        else:
+            cookie_name = "_auth_sso"
+
+        env_lines = [
+            "OAUTH2_PROXY_PROVIDER=oidc",
+            f"OAUTH2_PROXY_OIDC_ISSUER_URL={kc_issuer_base}/realms/master",
+            f"OAUTH2_PROXY_CLIENT_ID={client_id}",
+            f"OAUTH2_PROXY_CLIENT_SECRET={client_secret}",
+            f"OAUTH2_PROXY_COOKIE_NAME={cookie_name}",
+            f"OAUTH2_PROXY_COOKIE_SECRET={cookie_secret}",
+            f"OAUTH2_PROXY_COOKIE_SECURE={'true' if cookie_secure else 'false'}",
+            f"OAUTH2_PROXY_COOKIE_DOMAINS={cookie_domains_str}",
+            "OAUTH2_PROXY_COOKIE_SAMESITE=lax",
+            f"OAUTH2_PROXY_COOKIE_REFRESH={cookie_refresh_str}",
+            f"OAUTH2_PROXY_COOKIE_EXPIRE={cookie_expire_str}",
+            "OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST=false",
+            "OAUTH2_PROXY_COOKIE_CSRF_EXPIRE=15m",
+            "OAUTH2_PROXY_APPROVAL_PROMPT=",
+            f"OAUTH2_PROXY_WHITELIST_DOMAINS={safe_whitelist}",
+            "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true",
+            "OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256",
+            "OAUTH2_PROXY_SCOPE=openid email profile",
+            "OAUTH2_PROXY_EMAIL_DOMAINS=*",
+            "OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true",
+            "OAUTH2_PROXY_OIDC_EMAIL_CLAIM=preferred_username",
+            "OAUTH2_PROXY_SET_XAUTHREQUEST=true",
+            "OAUTH2_PROXY_PASS_ACCESS_TOKEN=false",
+            "OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=false",
+            "OAUTH2_PROXY_REVERSE_PROXY=true",
+            f"OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:{port}",
+        ]
+        if redis_url:
+            env_lines.extend([
+                "OAUTH2_PROXY_SESSION_STORE_TYPE=redis",
+                f"OAUTH2_PROXY_REDIS_CONNECTION_URL={redis_url}",
+            ])
+            if redis_password:
+                env_lines.append(f"OAUTH2_PROXY_REDIS_PASSWORD={redis_password}")
+
+        config_hash = hashlib.sha256("\n".join(sorted(env_lines)).encode("utf-8")).hexdigest()[:24]
+
+        # 幂等检测：若容器已在运行且配置哈希完全一致，跳过重建，零中断
+        chk_rc, chk_out, _ = run_cmd_args([
+            "docker", "inspect", "--format",
+            "{{.State.Running}}|{{index .Config.Labels \"kam.config.hash\"}}",
+            container_name
+        ])
+        if chk_rc == 0 and chk_out.strip() == f"true|{config_hash}":
+            log(f"代理容器 {container_name} 配置无变更，保持运行（免登录 {ttl_days} 天）")
+            return True, ""
+
         rollback_name = f"{container_name}-rollback-{int(time.time())}"
         old_rc, _, _ = run_cmd_args(["docker", "inspect", "--format", "{{.Id}}", container_name])
         if old_rc != 0:
@@ -1828,42 +2046,6 @@ def _ensure_single_sso_container(container_name, client_id, client_secret, port,
                 run_cmd_args(["docker", "start", container_name])
                 return False, f"无法安全替换代理容器，旧容器已保留: {stop_err or rename_err}"
 
-        # 核心修复 #01 / #07：为 4180 (global-sso)、4181 (global-sso-passkey)、4182 (global-sso-password) 物理隔离 Cookie 名称
-        if client_id == GLOBAL_PASSKEY_SSO_CLIENT_ID:
-            cookie_name = "_auth_sso_pk"
-        elif client_id == GLOBAL_PASSWORD_SSO_CLIENT_ID:
-            cookie_name = "_auth_sso_pw"
-        else:
-            cookie_name = "_auth_sso"
-        env_lines = [
-            "OAUTH2_PROXY_PROVIDER=oidc",
-            f"OAUTH2_PROXY_OIDC_ISSUER_URL={kc_issuer_base}/realms/master",
-            f"OAUTH2_PROXY_CLIENT_ID={client_id}",
-            f"OAUTH2_PROXY_CLIENT_SECRET={client_secret}",
-            f"OAUTH2_PROXY_COOKIE_NAME={cookie_name}",
-            f"OAUTH2_PROXY_COOKIE_SECRET={cookie_secret}",
-            f"OAUTH2_PROXY_COOKIE_SECURE={'true' if cookie_secure else 'false'}",
-            f"OAUTH2_PROXY_COOKIE_DOMAINS={cookie_domains_str}",
-            "OAUTH2_PROXY_COOKIE_SAMESITE=lax",
-            "OAUTH2_PROXY_COOKIE_REFRESH=15m",
-            "OAUTH2_PROXY_COOKIE_EXPIRE=12h",
-            "OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST=false",
-            "OAUTH2_PROXY_COOKIE_CSRF_EXPIRE=15m",
-            "OAUTH2_PROXY_APPROVAL_PROMPT=",
-            f"OAUTH2_PROXY_WHITELIST_DOMAINS={safe_whitelist}",
-            "OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true",
-            "OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256",
-            "OAUTH2_PROXY_SCOPE=openid email profile",
-            "OAUTH2_PROXY_EMAIL_DOMAINS=*",
-            "OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true",
-            "OAUTH2_PROXY_OIDC_EMAIL_CLAIM=preferred_username",
-            "OAUTH2_PROXY_SET_XAUTHREQUEST=true",
-            "OAUTH2_PROXY_PASS_ACCESS_TOKEN=false",
-            "OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=false",
-            "OAUTH2_PROXY_REVERSE_PROXY=true",
-            f"OAUTH2_PROXY_HTTP_ADDRESS=127.0.0.1:{port}",
-        ]
-
         env_file_path = None
         try:
             env_dir = os.path.dirname(CONFIG_FILE) if os.path.isdir(os.path.dirname(CONFIG_FILE)) else "/tmp"
@@ -1878,6 +2060,7 @@ def _ensure_single_sso_container(container_name, client_id, client_secret, port,
                 "--name", container_name,
                 "--restart", "always",
                 "--network", "host",
+                "--label", f"kam.config.hash={config_hash}",
                 "--env-file", env_file_path,
                 "quay.io/oauth2-proxy/oauth2-proxy:v7.6.0"
             ]
@@ -2022,6 +2205,11 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             if d.strip() and d.strip() != '*'
         )
 
+        # 3.5 同步 Keycloak 会话超时并准备轻量 Redis 会话存储（消除 4KB 分片 Cookie 损坏）
+        if not _in_test_env():
+            _sync_keycloak_session_timeouts(SESSION_TTL_DAYS)
+        redis_url, redis_pwd = _ensure_sso_redis_container()
+
         # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180)
         c_ok1, c_err1 = _ensure_single_sso_container(
             container_name=GLOBAL_SSO_CONTAINER,
@@ -2031,7 +2219,10 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             cookie_secret=cookie_secret,
             cookie_domains_str=cookie_domains_str,
             safe_whitelist=safe_whitelist,
-            cookie_secure=cookie_secure
+            cookie_secure=cookie_secure,
+            session_ttl_days=SESSION_TTL_DAYS,
+            redis_url=redis_url,
+            redis_password=redis_pwd
         )
         if not c_ok1:
             return False, c_err1
@@ -2045,7 +2236,10 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             cookie_secret=cookie_secret,
             cookie_domains_str=cookie_domains_str,
             safe_whitelist=safe_whitelist,
-            cookie_secure=cookie_secure
+            cookie_secure=cookie_secure,
+            session_ttl_days=SESSION_TTL_DAYS,
+            redis_url=redis_url,
+            redis_password=redis_pwd
         )
         if not c_ok2:
             return False, c_err2
@@ -2060,7 +2254,10 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
                 cookie_secret=cookie_secret,
                 cookie_domains_str=cookie_domains_str,
                 safe_whitelist=safe_whitelist,
-                cookie_secure=cookie_secure
+                cookie_secure=cookie_secure,
+                session_ttl_days=SESSION_TTL_DAYS,
+                redis_url=redis_url,
+                redis_password=redis_pwd
             )
             if not c_ok3:
                 return False, c_err3
@@ -3423,16 +3620,25 @@ def do_apply_ssl(domain, acme_id, dns_id=None):
 def _save_settings_from_dict(form_dict):
     """统一保存系统设置配置的底层函数，消除 /settings 与 /api/settings 重复逻辑（修复A1）"""
     kc_changed = False
+    session_ttl_changed = False
     with _data_lock:
         cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
 
         old_kc_url = cfg.get("keycloak_url", "")
         old_kc_admin = cfg.get("keycloak_admin", "")
+        old_ttl_days = int(cfg.get("session_ttl_days", 30))
 
         if form_dict.get('web_port'):
             cfg['web_port'] = int(form_dict['web_port'])
             if not 1 <= cfg['web_port'] <= 65535:
                 raise ValueError("面板端口必须为 1 到 65535")
+        if form_dict.get('session_ttl_days') is not None and str(form_dict.get('session_ttl_days')).strip() != "":
+            ttl_days_val = int(str(form_dict.get('session_ttl_days')).strip())
+            if not 1 <= ttl_days_val <= 365:
+                raise ValueError("免登录有效天数必须为 1 到 365 之间的整数")
+            cfg['session_ttl_days'] = ttl_days_val
+            if ttl_days_val != old_ttl_days:
+                session_ttl_changed = True
         if form_dict.get('keycloak_url') is not None:
             k_url = form_dict['keycloak_url'].strip()
             if k_url:
@@ -3486,15 +3692,17 @@ def _save_settings_from_dict(form_dict):
                 _KC_TOKEN_CACHE["token"] = None
                 _KC_TOKEN_CACHE["expires_at"] = 0
 
-    if kc_changed and not _in_test_env():
-        def _sync_after_kc_change():
+    if (kc_changed or session_ttl_changed) and not _in_test_env():
+        def _sync_after_settings_change():
             try:
+                _sync_keycloak_session_timeouts(SESSION_TTL_DAYS)
                 if load_data():
                     ensure_global_sso_container()
-                    sync_all_sites_permissions()
+                    if kc_changed:
+                        sync_all_sites_permissions()
             except Exception as ex:
-                log(f"Keycloak 设置变更后同步 SSO 容器提示: {ex}")
-        threading.Thread(target=_sync_after_kc_change, daemon=True).start()
+                log(f"系统设置变更后同步 SSO 会话配置提示: {ex}")
+        threading.Thread(target=_sync_after_settings_change, daemon=True).start()
 
     return True, ""
 
@@ -3525,7 +3733,9 @@ def api_settings():
         ok, err = _save_settings_from_dict(req_dict)
         if ok:
             return jsonify({"success": True})
-        return jsonify({"success": False, "error": err})
+        return jsonify({"success": False, "error": err}), 400
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
         log(f"保存系统设置异常: {e}")
         return jsonify({"success": False, "error": "保存系统设置失败，请查看服务端日志"}), 500
