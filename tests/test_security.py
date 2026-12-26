@@ -1492,5 +1492,72 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 self.assertIn("ABCD123456.com.example.app", aasa_conf)
                 self.assertNotIn("bad-id", aasa_conf)
 
+        # 3. 验证「应用 -> 新建/编辑 Apple Passkey 客户端」自动托管多域名 AASA 并读取 Keycloak 真实 rpId
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_file = os.path.join(tmpdir, "oidc_clients.json")
+            site_a_dir = os.path.join(tmpdir, "site_a")
+            site_b_dir = os.path.join(tmpdir, "site_b")
+            os.makedirs(site_a_dir, exist_ok=True)
+            os.makedirs(site_b_dir, exist_ok=True)
+            created_clients = []
+            flows = [{"id": "flow-pk", "alias": "passkey-only-browser"}]
+
+            def fake_call_kc_apple(endpoint, method="GET", json_data=None, params=None):
+                if endpoint == "" and method == "GET":
+                    return {"webAuthnPolicyPasswordlessRpId": "example.com"}, 200, ""
+                if endpoint == "authentication/flows" and method == "GET":
+                    return flows, 200, ""
+                if endpoint == "clients" and method == "GET":
+                    cid = (params or {}).get("clientId")
+                    return [c for c in created_clients if c.get("clientId") == cid], 200, ""
+                if endpoint == "clients" and method == "POST":
+                    obj = dict(json_data)
+                    obj["id"] = "uuid-apple-1"
+                    created_clients.append(obj)
+                    return {"id": "uuid-apple-1"}, 201, ""
+                if endpoint.startswith("clients/") and method == "PUT":
+                    return {}, 204, ""
+                if endpoint.endswith("/protocol-mappers/models") and method == "GET":
+                    return [], 200, ""
+                if endpoint.endswith("/protocol-mappers/models") and method == "POST":
+                    return {}, 201, ""
+                return {}, 200, ""
+
+            def fake_proxy_path(domain):
+                if domain == "example.com":
+                    return os.path.join(site_a_dir, "root.conf")
+                if domain == "new.example.org":
+                    return os.path.join(site_b_dir, "root.conf")
+                return None
+
+            client = kam_app.app.test_client()
+            with patch.object(kam_app, "OIDC_CLIENTS_FILE", meta_file), \
+                 patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+                 patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", "https://sso.example.com")), \
+                 patch.object(kam_app, "call_keycloak_api", side_effect=fake_call_kc_apple), \
+                 patch.object(kam_app, "get_proxy_conf_path", side_effect=fake_proxy_path):
+                self.assertEqual(kam_app._get_effective_webauthn_rp_id(force_refresh=True), "example.com")
+                with client.session_transaction() as sess:
+                    sess["logged_in"] = True
+                    sess["user"] = kam_app.ADMIN_USERNAME
+                    sess["csrf_token"] = "tok"
+                res = client.post("/api/oidc/clients", data={
+                    "_csrf_token": "tok",
+                    "name": "iOS Build Center",
+                    "client_id": "ios-build",
+                    "auth_method": "apple_passkey",
+                    "apple_app_id": "TEAM123456.com.example.ios",
+                    "aasa_domains": "example.com\nnew.example.org",
+                    "redirect_uris": "",
+                })
+                self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+                body = json.loads(res.get_data(as_text=True))
+                self.assertTrue(body["success"])
+                self.assertEqual(body["aasa_domains"], ["example.com", "new.example.org"])
+                self.assertIn("example.com", body["aasa_sync"]["synced_domains"])
+                self.assertIn("new.example.org", body["aasa_sync"]["synced_domains"])
+                self.assertTrue(os.path.exists(os.path.join(site_a_dir, "aasa.conf")))
+                self.assertTrue(os.path.exists(os.path.join(site_b_dir, "aasa.conf")))
+
 if __name__ == '__main__':
     unittest.main()

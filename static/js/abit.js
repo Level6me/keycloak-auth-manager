@@ -2030,12 +2030,17 @@ function renderOidcClients(filterKeyword = '') {
     // 1. 渲染卡片视图 (Card Grid)
     cardContainer.innerHTML = clients.map(c => {
         const isSys = c.is_system;
-        const authBadge = c.auth_method === 'passkey_only' ? 
-            `<span class="badge success">仅 Passkey</span>` : 
-            (c.auth_method === 'password_only' ? `<span class="badge secondary">仅密码</span>` : `<span class="badge accent">混合认证</span>`);
+        const authBadge = c.auth_method === 'apple_passkey' ?
+            `<span class="badge success">🍎 Apple Passkey</span>` :
+            (c.auth_method === 'passkey_only' ?
+                `<span class="badge success">仅 Passkey</span>` :
+                (c.auth_method === 'password_only' ? `<span class="badge secondary">仅密码</span>` : `<span class="badge accent">混合认证</span>`));
 
         const sysBadge = isSys ? `<span class="badge warning" style="font-size: 10px;">系统内置</span>` : '';
-        const uris = (c.redirect_uris || []).slice(0, 2).map(u => `<div style="font-family: monospace; font-size: 11px; color: var(--text-sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; min-width: 0;">🔗 ${escapeHtml(u)}</div>`).join('');
+        const appleMetaHtml = c.auth_method === 'apple_passkey' ?
+            `<div style="font-family: monospace; font-size: 11px; color: var(--text-sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🍎 ${escapeHtml(c.apple_app_id || '')}</div>` +
+            ((c.aasa_domains || []).length ? `<div style="font-family: monospace; font-size: 11px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🌐 AASA: ${escapeHtml((c.aasa_domains || []).join(', '))}</div>` : '') : '';
+        const uris = appleMetaHtml + (c.redirect_uris || []).slice(0, 2).map(u => `<div style="font-family: monospace; font-size: 11px; color: var(--text-sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; min-width: 0;">🔗 ${escapeHtml(u)}</div>`).join('');
 
         const secretId = `secret_${c.client_id.replace(/[^a-zA-Z0-9]/g, '_')}`;
 
@@ -2092,9 +2097,11 @@ function renderOidcClients(filterKeyword = '') {
     if (tableBody) {
         tableBody.innerHTML = clients.map(c => {
             const isSys = c.is_system;
-            const authBadge = c.auth_method === 'passkey_only' ? 
-                `<span class="badge success">仅 Passkey</span>` : 
-                (c.auth_method === 'password_only' ? `<span class="badge secondary">仅密码</span>` : `<span class="badge accent">混合认证</span>`);
+            const authBadge = c.auth_method === 'apple_passkey' ?
+                `<span class="badge success">🍎 Apple Passkey</span>` :
+                (c.auth_method === 'passkey_only' ?
+                    `<span class="badge success">仅 Passkey</span>` :
+                    (c.auth_method === 'password_only' ? `<span class="badge secondary">仅密码</span>` : `<span class="badge accent">混合认证</span>`));
 
             const sysBadge = isSys ? `<span class="badge warning" style="font-size: 10px; margin-left: 4px;">系统内置</span>` : '';
             const uris = (c.redirect_uris || []).length > 0 ? 
@@ -2161,10 +2168,32 @@ function toggleSecretInputVisibility(inputId) {
     input.type = input.type === 'password' ? 'text' : 'password';
 }
 
+function toggleApplePasskeyFields(mode) {
+    const isEdit = mode === 'edit';
+    const sel = document.getElementById(isEdit ? 'edit_oidc_auth_method' : 'oidc_auth_method');
+    const box = document.getElementById(isEdit ? 'edit_oidc_apple_passkey_box' : 'oidc_apple_passkey_box');
+    const appIdEl = document.getElementById(isEdit ? 'edit_oidc_apple_app_id' : 'oidc_apple_app_id');
+    const domainsEl = document.getElementById(isEdit ? 'edit_oidc_aasa_domains' : 'oidc_aasa_domains');
+    const redirEl = document.getElementById(isEdit ? 'edit_oidc_redirect_uris' : 'oidc_redirect_uris');
+    if (!sel || !box) return;
+    const isApple = sel.value === 'apple_passkey';
+    box.style.display = isApple ? 'block' : 'none';
+    if (appIdEl) appIdEl.required = isApple;
+    if (isApple) {
+        if (domainsEl && !domainsEl.value.trim() && cachedOidcEndpoints && cachedOidcEndpoints.webauthn_rp_id) {
+            domainsEl.value = cachedOidcEndpoints.webauthn_rp_id;
+        }
+        if (redirEl && !redirEl.value.trim()) {
+            redirEl.value = (cachedOidcEndpoints && cachedOidcEndpoints.default_native_redirect_uri) || 'keycloak-auth-native://auth/callback';
+        }
+    }
+}
+
 function openAddOidcClientModal() {
     const modal = document.getElementById('addOidcClientModal');
     if (modal) {
         document.getElementById('addOidcClientForm').reset();
+        toggleApplePasskeyFields('add');
         modal.classList.add('active');
     }
 }
@@ -2184,11 +2213,16 @@ function openEditOidcClientModal(clientId) {
     document.getElementById('edit_oidc_client_id').value = client.client_id;
     document.getElementById('edit_oidc_app_name').value = client.name || client.client_id;
     document.getElementById('edit_oidc_auth_method').value = client.auth_method || 'hybrid';
+    const editAppIdEl = document.getElementById('edit_oidc_apple_app_id');
+    const editDomainsEl = document.getElementById('edit_oidc_aasa_domains');
+    if (editAppIdEl) editAppIdEl.value = client.apple_app_id || '';
+    if (editDomainsEl) editDomainsEl.value = (client.aasa_domains || []).join('\n');
     document.getElementById('edit_oidc_redirect_uris').value = (client.redirect_uris || []).join('\n');
     const rawLogout = (client.post_logout_redirect_uris || '+').trim();
     document.getElementById('edit_oidc_post_logout_uris').value =
         rawLogout === '+' ? '+' : rawLogout.split('##').map(s => s.trim()).filter(Boolean).join('\n');
     document.getElementById('edit_oidc_app_desc').value = client.description || '';
+    toggleApplePasskeyFields('edit');
 
     const modal = document.getElementById('editOidcClientModal');
     if (modal) modal.classList.add('active');
@@ -2250,6 +2284,11 @@ async function submitEditOidcClientForm(event) {
     formData.append('redirect_uris', redirectUris);
     formData.append('post_logout_redirect_uris', postLogoutUris);
     formData.append('description', description);
+    if (authMethod === 'apple_passkey') {
+        formData.append('public_client', 'true');
+        formData.append('apple_app_id', (document.getElementById('edit_oidc_apple_app_id')?.value || '').trim());
+        formData.append('aasa_domains', (document.getElementById('edit_oidc_aasa_domains')?.value || '').trim());
+    }
 
     try {
         const res = await fetch(`/api/oidc/clients/${encodeURIComponent(clientId)}`, {
@@ -2300,6 +2339,11 @@ async function submitAddOidcClientForm(e) {
         formData.append('post_logout_redirect_uris', postLogoutUris);
     }
     formData.append('description', desc);
+    if (authMethod === 'apple_passkey') {
+        formData.append('public_client', 'true');
+        formData.append('apple_app_id', (document.getElementById('oidc_apple_app_id')?.value || '').trim());
+        formData.append('aasa_domains', (document.getElementById('oidc_aasa_domains')?.value || '').trim());
+    }
     formData.append('_csrf_token', getCsrfToken());
 
     try {
@@ -3201,6 +3245,7 @@ window.switchAppsView = switchAppsView;
 window.filterOidcApps = filterOidcApps;
 window.renderOidcClients = renderOidcClients;
 window.loadOidcClientsAjax = loadOidcClientsAjax;
+window.toggleApplePasskeyFields = toggleApplePasskeyFields;
 window.openAddOidcClientModal = openAddOidcClientModal;
 window.closeAddOidcClientModal = closeAddOidcClientModal;
 window.openGlobalOidcEndpointsModal = openGlobalOidcEndpointsModal;
