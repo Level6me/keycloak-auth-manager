@@ -397,15 +397,20 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                  patch.object(kam_app, "reload_openresty", return_value=True):
                 conf_txt = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
                 self.assertNotIn("_by_lua_block", conf_txt)
+                self.assertNotIn('""', conf_txt)
                 self.assertIn("set_by_lua_file $real_proto", conf_txt)
+                self.assertIn("rewrite_by_lua_file", conf_txt)
                 self.assertIn("access_by_lua_file", conf_txt)
                 self.assertIn("location = /oauth2/auth", conf_txt)
                 self.assertIn("proxy_buffer_size 128k;", conf_txt)
                 self.assertIn("client_max_body_size 0;", conf_txt)
-                self.assertIn('proxy_set_header X-Original-URL "";', conf_txt)
-                self.assertIn('proxy_set_header X-Forwarded-Preferred-Username "";', conf_txt)
                 with open(os.path.join(tmpdir, "lua", "access_control.lua"), "r", encoding="utf-8") as lf:
                     self.assertIn("string.lower", lf.read())
+                with open(os.path.join(tmpdir, "lua", "clear_auth_headers.lua"), "r", encoding="utf-8") as lf:
+                    clr_lua = lf.read()
+                    self.assertIn('"X-Original-URL"', clr_lua)
+                    self.assertIn('"X-Forwarded-Preferred-Username"', clr_lua)
+                    self.assertIn("ngx.req.clear_header", clr_lua)
 
     def test_bypass_hardening_empty_sites_proxy_isolation_and_logout(self):
         """验证绕过防护：空 allowed_sites 拒绝访问、冲突 proxy/*.conf 隔离与回滚、停用/删号即时 logout"""

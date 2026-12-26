@@ -2590,9 +2590,34 @@ if #cookies_to_add > 0 then
 end
 """
 
+        lua_files_to_write["clear_content_length.lua"] = """ngx.req.clear_header("Content-Length")
+"""
+
+        lua_files_to_write["clear_auth_headers.lua"] = """local spoofed = {
+    "X-User",
+    "X-Email",
+    "X-WEBAUTH-USER",
+    "X-Forwarded-User",
+    "X-Forwarded-Email",
+    "X-Forwarded-Groups",
+    "X-Forwarded-Preferred-Username",
+    "X-Auth-Request-User",
+    "X-Auth-Request-Email",
+    "X-Auth-Request-Groups",
+    "X-Auth-Request-Preferred-Username",
+    "Remote-User",
+    "Remote-Email",
+    "X-Original-URL",
+    "X-Rewrite-URL",
+}
+for _, h in ipairs(spoofed) do
+    ngx.req.clear_header(h)
+end
+"""
+
         proto_detect_directive = f"    set_by_lua_file $real_proto {lua_container_dir}/real_proto.lua;"
 
-        # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令，100% 兼容 1Panel Go Nginx Parser）
+        # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令且避免空双引号字面量，100% 兼容 1Panel Go Nginx Parser）
         new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
 location ^~ /oauth2/ {
 """ + proto_detect_directive + """
@@ -2616,10 +2641,10 @@ location ^~ /oauth2/ {
 location = /oauth2/auth {
     internal;
 """ + proto_detect_directive + """
+    rewrite_by_lua_file """ + lua_container_dir + """/clear_content_length.lua;
     error_page 500 502 503 504 = @auth_error;
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """/oauth2/auth;
     proxy_pass_request_body off;
-    proxy_set_header Content-Length "";
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Host $host;
     proxy_set_header X-Scheme $real_proto;
@@ -2635,13 +2660,13 @@ location = /oauth2/auth {
     proxy_busy_buffers_size 256k;
 }
 
-# 漏洞#8 修复 + #03 并发子资源防 CSRF Cookie 挤占：非页面导航子请求返回 401，页面导航安全 302 跳转并保留真实外部 HTTPS 协议
+# 非页面导航子请求返回 401，页面导航安全 302 跳转并保留真实外部 HTTPS 协议
 location @login {
 """ + proto_detect_directive + """
     content_by_lua_file """ + lua_container_dir + """/login_redirect.lua;
 }
 
-# 漏洞#7 修复: auth_request 子请求 5xx 或后端连接失败时返回规范的 HTML 错误卡片（彻底杜绝 Safari 误触发文件下载）
+# auth_request 子请求 5xx 或后端连接失败时返回规范的 HTML 错误卡片
 location @auth_error {
     content_by_lua_file """ + lua_container_dir + """/auth_error.lua;
 }
@@ -2649,26 +2674,10 @@ location @auth_error {
 # 主内容 - 需要 SSO 认证 (支持全站 Passkey 免密)
 location ^~ / {
 """ + proto_detect_directive + """
+    rewrite_by_lua_file """ + lua_container_dir + """/clear_auth_headers.lua;
     auth_request /oauth2/auth;
     error_page 401 = @login;
     add_header Cache-Control "no-cache, no-store, must-revalidate";
-    
-    # 漏洞#3 修复: 先将所有客户端可能伪造的身份请求头与路径重写头清空，再从 auth_request 结果注入
-    proxy_set_header X-User "";
-    proxy_set_header X-Email "";
-    proxy_set_header X-WEBAUTH-USER "";
-    proxy_set_header X-Forwarded-User "";
-    proxy_set_header X-Forwarded-Email "";
-    proxy_set_header X-Forwarded-Groups "";
-    proxy_set_header X-Forwarded-Preferred-Username "";
-    proxy_set_header X-Auth-Request-User "";
-    proxy_set_header X-Auth-Request-Email "";
-    proxy_set_header X-Auth-Request-Groups "";
-    proxy_set_header X-Auth-Request-Preferred-Username "";
-    proxy_set_header Remote-User "";
-    proxy_set_header Remote-Email "";
-    proxy_set_header X-Original-URL "";
-    proxy_set_header X-Rewrite-URL "";
 
     auth_request_set $user $upstream_http_x_auth_request_user;
     auth_request_set $email $upstream_http_x_auth_request_email;
@@ -2973,7 +2982,7 @@ def _ensure_1panel_parser_compatible_proxy_conf(domain):
             return
         with open(proxy_conf, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
-        if "_by_lua_block" not in content:
+        if "_by_lua_block" not in content and '""' not in content:
             return
         fresh_data = load_data()
         auth = fresh_data.get(domain) if isinstance(fresh_data, dict) else None
