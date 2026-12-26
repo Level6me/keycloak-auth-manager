@@ -1093,6 +1093,17 @@
                     <span class="slider"></span>
                 </label>
             </div>
+
+            <div class="setting-row" style="padding: 6px 0; border-top: 1px solid var(--border-subtle); margin-top: 6px; padding-top: 8px;">
+                <div class="setting-info">
+                    <span class="setting-label" style="font-size: 13px;">🍎 启用 Apple 原生 Passkey 认证</span>
+                    <span class="setting-desc" style="font-size: 11px;">为原生 iOS / macOS App 开放免浏览器 Passkey 发现与验签接口</span>
+                </div>
+                <label class="switch">
+                    <input type="checkbox" id="modalToggleApplePasskey" onchange="handleAuthMethodsToggle()">
+                    <span class="slider"></span>
+                </label>
+            </div>
         </div>
 
         <!-- Bypass Auth Paths -->
@@ -1683,6 +1694,23 @@
                 <div id="addBypassPathsList" style="display: flex; flex-direction: column; gap: 6px;"></div>
             </div>
 
+            <div class="card" style="background: var(--card-sec); border-color: var(--border-subtle); padding: 12px 14px; margin: 14px 0;">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+                    <div style="display: flex; flex-direction: column;">
+                        <span style="font-size: 13px; font-weight: 700; color: var(--text);">🍎 启用 Apple 原生 Passkey 认证</span>
+                        <span style="font-size: 11px; color: var(--text-sec); margin-top: 2px;">为原生 iOS / macOS App 开放发现端点与无浏览器 Passkey 验签接口</span>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="add_apple_passkey" name="apple_passkey" onchange="const box=document.getElementById('add_apple_passkey_extra'); if(box) box.style.display=this.checked?'block':'none';">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div id="add_apple_passkey_extra" style="display: none; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle);">
+                    <label class="form-label" style="font-size: 12px;">Apple App ID（可选，自动同步 AASA）</label>
+                    <input type="text" id="add_apple_app_id" name="apple_app_id" class="input-box" placeholder="例如: ABCD123456.com.example.app（留空则沿用已配置项）" style="font-family: monospace; font-size: 12px;">
+                </div>
+            </div>
+
             <div style="display: flex; gap: 10px; margin-top: 16px;">
                 <button type="button" class="btn secondary w-full" onclick="closeAddDomainModal()" style="padding: 11px;">取 消</button>
                 <button type="submit" id="addSubmitBtn" class="btn accent w-full" style="padding: 11px;">🚀 立即创建</button>
@@ -2052,6 +2080,16 @@ document.getElementById('authAddForm').addEventListener('submit', async function
     }
     formData.set('allow_passkey', allowPasskey ? 'true' : 'false');
     formData.set('allow_password', allowPassword ? 'true' : 'false');
+    const applePasskeyEl = document.getElementById('add_apple_passkey');
+    const applePasskey = applePasskeyEl ? applePasskeyEl.checked : false;
+    formData.set('apple_passkey', applePasskey ? 'true' : 'false');
+    if (applePasskey) {
+        const appleAppIdVal = (document.getElementById('add_apple_app_id')?.value || '').trim();
+        if (appleAppIdVal) formData.set('apple_app_id', appleAppIdVal);
+        else formData.delete('apple_app_id');
+    } else {
+        formData.delete('apple_app_id');
+    }
 
     const applySslEl = document.getElementById('add_apply_ssl');
     const authMethodEl = document.getElementById('add_auth_method');

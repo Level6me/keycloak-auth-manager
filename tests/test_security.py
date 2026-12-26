@@ -1559,5 +1559,39 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 self.assertTrue(os.path.exists(os.path.join(site_a_dir, "aasa.conf")))
                 self.assertTrue(os.path.exists(os.path.join(site_b_dir, "aasa.conf")))
 
+        # 4. 验证「域名 -> 添加认证/详情弹窗」的 apple_passkey 勾选开关精准控制反代注入
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf_path = os.path.join(tmpdir, "root.conf")
+            for enabled_flag in (False, True):
+                fake_sites = {
+                    "ci.example.com": {
+                        "allow_passkey": True,
+                        "allow_password": False,
+                        "apple_passkey": enabled_flag,
+                        "auth_enabled": True,
+                        "proxy_enabled": True,
+                    }
+                }
+                with patch.object(kam_app, "get_proxy_conf_path", return_value=conf_path), \
+                     patch.object(kam_app, "load_data", return_value=fake_sites), \
+                     patch.object(kam_app, "get_allowed_users_for_domain", return_value=(True, [])), \
+                     patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", "https://sso.example.com")), \
+                     patch.object(kam_app, "_get_effective_webauthn_rp_id", return_value="example.com"):
+                    written = kam_app.update_nginx_config(
+                        domain="ci.example.com",
+                        oauth_port=4181,
+                        target_host="127.0.0.1",
+                        target_port=8080,
+                        auth_enabled=True,
+                        proxy_enabled=True,
+                        reload_nginx=False,
+                    )
+                if enabled_flag:
+                    self.assertIn("location ^~ /native-auth/passkey/", written)
+                    self.assertIn('"native_passkey"', written)
+                else:
+                    self.assertNotIn("location ^~ /native-auth/passkey/", written)
+                    self.assertNotIn('"native_passkey"', written)
+
 if __name__ == '__main__':
     unittest.main()

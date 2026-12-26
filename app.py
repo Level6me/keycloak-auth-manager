@@ -3124,7 +3124,9 @@ end
                 "redirect_uri": DEFAULT_NATIVE_REDIRECT_URI,
             }
             native_passkey_proxy_block = ""
-            if allow_passkey and effective_rp_id:
+            site_apple_passkey = site_info.get('apple_passkey')
+            enable_native_passkey = bool(site_apple_passkey) if site_apple_passkey is not None else bool(allow_passkey)
+            if enable_native_passkey and allow_passkey and effective_rp_id:
                 discovery_obj["native_passkey"] = {
                     "rp_id": effective_rp_id,
                     "options_endpoint": "/native-auth/passkey/options",
@@ -4197,6 +4199,12 @@ def api_create():
 
     allow_passkey = request.form.get('allow_passkey', 'true').lower() in ['true', '1', 'on']
     allow_password = request.form.get('allow_password', 'true').lower() in ['true', '1', 'on']
+    apple_passkey = request.form.get('apple_passkey', 'false').lower() in ['true', '1', 'on']
+    apple_app_id = request.form.get('apple_app_id', '').strip()
+    if apple_passkey and not allow_passkey:
+        return jsonify({"success": False, "error": "启用 Apple 原生 Passkey 认证需同时开启 Passkey (WebAuthn) 认证"}), 400
+    if apple_passkey and apple_app_id and not _APPLE_APP_ID_RE.fullmatch(apple_app_id):
+        return jsonify({"success": False, "error": "Apple App ID 格式非法（需为 10 位 TeamID.BundleID）"}), 400
     if not allow_passkey and not allow_password:
         return jsonify({"success": False, "error": "必须至少启用一种登录认证方式（Passkey 或密码）"}), 400
 
@@ -4257,10 +4265,14 @@ def api_create():
             'auth_enabled': True,
             'allow_passkey': allow_passkey,
             'allow_password': allow_password,
+            'apple_passkey': apple_passkey,
+            'apple_app_id': apple_app_id if apple_passkey else '',
             'bypass_paths': bypass_paths
         }
         save_data(fresh_data)
     sync_site_policy_to_keycloak_theme()
+    if apple_passkey and apple_app_id:
+        sync_all_apple_aasa_configs(reload_nginx=False)
 
     # 3. 极速生成 Nginx / OpenResty 反代配置（根据纯 Passkey 还是混合模式精准连接对应代理池端口）
     conf = create_nginx_auth(domain, oauth_port, target_host, port)
@@ -5427,6 +5439,7 @@ def api_update_domain_auth_methods(domain):
 
         allow_passkey = request.form.get('allow_passkey', 'true').lower() == 'true'
         allow_password = request.form.get('allow_password', 'true').lower() == 'true'
+        apple_passkey_raw = request.form.get('apple_passkey')
 
         if not allow_passkey and not allow_password:
             return jsonify({"success": False, "error": "必须至少保留一种登录认证方式（Passkey 或密码）"})
@@ -5435,6 +5448,10 @@ def api_update_domain_auth_methods(domain):
         original_auth = copy.deepcopy(auth)
         auth['allow_passkey'] = allow_passkey
         auth['allow_password'] = allow_password
+        if apple_passkey_raw is not None:
+            auth['apple_passkey'] = (apple_passkey_raw.lower() == 'true') and allow_passkey
+        elif not allow_passkey:
+            auth['apple_passkey'] = False
 
         oauth_port, client_id, container_name = get_domain_sso_profile({
             'allow_passkey': allow_passkey,
@@ -5475,6 +5492,7 @@ def api_update_domain_auth_methods(domain):
             "success": True,
             "allow_passkey": allow_passkey,
             "allow_password": allow_password,
+            "apple_passkey": bool(data.get(domain, {}).get('apple_passkey', False)),
             "oauth_port": oauth_port,
             "nginx_config": new_conf
         })
@@ -7069,6 +7087,17 @@ def sync_all_apple_aasa_configs(reload_nginx=True):
             dl = str(d or "").strip().lower()
             if is_valid_domain(dl) and app_id not in domain_apps[dl]:
                 domain_apps[dl].append(app_id)
+
+    # 2.5 聚合站点配置中勾选了 apple_passkey 且填写了 apple_app_id 的条目
+    for site_dom, site_cfg in (load_data() or {}).items():
+        if not isinstance(site_cfg, dict) or not site_cfg.get("apple_passkey"):
+            continue
+        app_id = str(site_cfg.get("apple_app_id") or "").strip()
+        if not _APPLE_APP_ID_RE.fullmatch(app_id):
+            continue
+        for d in filter(None, {site_dom, kc_host, rp_id}):
+            if is_valid_domain(d) and app_id not in domain_apps[d]:
+                domain_apps[d].append(app_id)
 
     synced = []
     external = []

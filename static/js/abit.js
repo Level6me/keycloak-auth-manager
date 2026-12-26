@@ -405,12 +405,14 @@ function openDomainDetail(domain) {
     const toggleAuth = document.getElementById('modalToggleAuth');
     const toggleAllowPasskey = document.getElementById('modalToggleAllowPasskey');
     const toggleAllowPassword = document.getElementById('modalToggleAllowPassword');
+    const toggleApplePasskey = document.getElementById('modalToggleApplePasskey');
 
     if (toggleProxy) toggleProxy.checked = !!auth.proxy_enabled;
     if (toggleSsl) toggleSsl.checked = !!auth.ssl_enabled;
     if (toggleAuth) toggleAuth.checked = !!auth.auth_enabled;
     if (toggleAllowPasskey) toggleAllowPasskey.checked = (auth.allow_passkey !== false);
     if (toggleAllowPassword) toggleAllowPassword.checked = (auth.allow_password !== false);
+    if (toggleApplePasskey) toggleApplePasskey.checked = (auth.apple_passkey === true);
 
     // 填充与加载 1Panel 关联证书选择器
     populateModalDomainSslCerts(auth.ssl_id || 0);
@@ -749,8 +751,10 @@ async function handleAuthMethodsToggle() {
     const domain = currentDetailDomain;
     const passkeyToggle = document.getElementById('modalToggleAllowPasskey');
     const passwordToggle = document.getElementById('modalToggleAllowPassword');
+    const applePasskeyToggle = document.getElementById('modalToggleApplePasskey');
     const allowPasskey = passkeyToggle ? passkeyToggle.checked : true;
     const allowPassword = passwordToggle ? passwordToggle.checked : true;
+    const applePasskey = applePasskeyToggle ? applePasskeyToggle.checked : false;
 
     if (!allowPasskey && !allowPassword) {
         showToast('必须至少保留一种登录认证方式（Passkey 或密码）！', 'warning');
@@ -760,11 +764,13 @@ async function handleAuthMethodsToggle() {
 
     if (passkeyToggle) passkeyToggle.disabled = true;
     if (passwordToggle) passwordToggle.disabled = true;
+    if (applePasskeyToggle) applePasskeyToggle.disabled = true;
 
     try {
         const formData = new FormData();
         formData.append('allow_passkey', allowPasskey ? 'true' : 'false');
         formData.append('allow_password', allowPassword ? 'true' : 'false');
+        formData.append('apple_passkey', applePasskey ? 'true' : 'false');
         formData.append('_csrf_token', (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '');
 
         const res = await fetch(`/api/domain/${domain}/auth_methods`, {
@@ -780,6 +786,7 @@ async function handleAuthMethodsToggle() {
         }
         if (passkeyToggle) passkeyToggle.disabled = false;
         if (passwordToggle) passwordToggle.disabled = false;
+        if (applePasskeyToggle) applePasskeyToggle.disabled = false;
 
         if (data.success) {
             const isPurePk = (allowPasskey && !allowPassword);
@@ -790,6 +797,7 @@ async function handleAuthMethodsToggle() {
             if (cachedDomainsData && cachedDomainsData[domain]) {
                 cachedDomainsData[domain].allow_passkey = allowPasskey;
                 cachedDomainsData[domain].allow_password = allowPassword;
+                cachedDomainsData[domain].apple_passkey = !!data.apple_passkey;
                 cachedDomainsData[domain].oauth_port = newPort;
                 cachedDomainsData[domain].client_id = newClientId;
                 cachedDomainsData[domain].container_name = newContainer;
@@ -816,6 +824,7 @@ async function handleAuthMethodsToggle() {
     } catch (e) {
         if (passkeyToggle) passkeyToggle.disabled = false;
         if (passwordToggle) passwordToggle.disabled = false;
+        if (applePasskeyToggle) applePasskeyToggle.disabled = false;
         showToast('网络请求异常: ' + e.message, 'error');
     }
 }
@@ -1808,6 +1817,8 @@ function openAddDomainModal() {
         if (typeof selectAddTargetType === 'function') selectAddTargetType('local');
         if (typeof toggleAddSSLSection === 'function') toggleAddSSLSection(false);
         if (typeof renderBypassPathRows === 'function') renderBypassPathRows('addBypassPathsList', []);
+        const appleExtra = document.getElementById('add_apple_passkey_extra');
+        if (appleExtra) appleExtra.style.display = 'none';
     }
     if (typeof loadCloudflareZones === 'function') loadCloudflareZones();
     if (typeof load1PanelAccounts === 'function') load1PanelAccounts();
