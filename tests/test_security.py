@@ -1060,11 +1060,9 @@ class SecurityRegressionTestSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = os.path.join(tmpdir, "config.json")
             with open(tmp_cfg, "w", encoding="utf-8") as cf:
-                json.dump({"web_port": 8088, "session_ttl_days": 14}, cf)
+                json.dump({"web_port": 8088, "session_ttl_days": 14, "console_username": "admin", "console_password": "StrongPass!23"}, cf)
 
-            with patch.object(kam_app, "CONFIG_FILE", tmp_cfg), \
-                 patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
-                 patch.object(kam_app, "ADMIN_USERNAME", "admin"):
+            with patch.object(kam_app, "CONFIG_FILE", tmp_cfg):
                 kam_app.load_config()
                 self.assertEqual(kam_app.SESSION_TTL_DAYS, 14)
                 self.assertEqual(kam_app.app.permanent_session_lifetime, timedelta(days=14))
