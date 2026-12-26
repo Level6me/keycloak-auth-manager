@@ -413,6 +413,16 @@ function openDomainDetail(domain) {
     if (toggleAllowPasskey) toggleAllowPasskey.checked = (auth.allow_passkey !== false);
     if (toggleAllowPassword) toggleAllowPassword.checked = (auth.allow_password !== false);
     if (toggleApplePasskey) toggleApplePasskey.checked = (auth.apple_passkey === true);
+    const modalAppleBundleBox = document.getElementById('modalAppleBundleBox');
+    const modalAppleBundleId = document.getElementById('modalAppleBundleId');
+    if (modalAppleBundleBox) modalAppleBundleBox.style.display = (auth.apple_passkey === true) ? 'block' : 'none';
+    if (modalAppleBundleId) {
+        let bVal = auth.apple_bundle_id || '';
+        if (!bVal && auth.apple_app_id && auth.apple_app_id.includes('.')) {
+            bVal = auth.apple_app_id.split('.').slice(1).join('.');
+        }
+        modalAppleBundleId.value = bVal;
+    }
 
     // 填充与加载 1Panel 关联证书选择器
     populateModalDomainSslCerts(auth.ssl_id || 0);
@@ -771,6 +781,12 @@ async function handleAuthMethodsToggle() {
         formData.append('allow_passkey', allowPasskey ? 'true' : 'false');
         formData.append('allow_password', allowPassword ? 'true' : 'false');
         formData.append('apple_passkey', applePasskey ? 'true' : 'false');
+        const modalAppleBundleBox = document.getElementById('modalAppleBundleBox');
+        const modalAppleBundleEl = document.getElementById('modalAppleBundleId');
+        if (modalAppleBundleBox) modalAppleBundleBox.style.display = applePasskey ? 'block' : 'none';
+        if (modalAppleBundleEl) {
+            formData.append('apple_bundle_id', applePasskey ? modalAppleBundleEl.value.trim() : '');
+        }
         formData.append('_csrf_token', (document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/) || [])[1] || '');
 
         const res = await fetch(`/api/domain/${domain}/auth_methods`, {
@@ -798,6 +814,8 @@ async function handleAuthMethodsToggle() {
                 cachedDomainsData[domain].allow_passkey = allowPasskey;
                 cachedDomainsData[domain].allow_password = allowPassword;
                 cachedDomainsData[domain].apple_passkey = !!data.apple_passkey;
+                if (data.apple_bundle_id !== undefined) cachedDomainsData[domain].apple_bundle_id = data.apple_bundle_id;
+                if (data.apple_app_id !== undefined) cachedDomainsData[domain].apple_app_id = data.apple_app_id;
                 cachedDomainsData[domain].oauth_port = newPort;
                 cachedDomainsData[domain].client_id = newClientId;
                 cachedDomainsData[domain].container_name = newContainer;

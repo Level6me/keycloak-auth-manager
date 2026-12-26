@@ -153,26 +153,12 @@
         <!-- 5. Apple Native Passkey Config -->
         <div class="card">
             <div class="card-header">
-                <span class="card-title">🍎 Apple 原生 Passkey 配置 (Associated Domains)</span>
+                <span class="card-title">🍎 Apple 原生 Passkey 全局配置</span>
             </div>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 10px;">
-                <div>
-                    <label class="form-label">Apple Team ID (10位开发者标识)</label>
-                    <input type="text" class="input-box" id="apple_team_id_input" name="apple_team_id" value="{{ apple_team_id or '' }}" maxlength="10" placeholder="例如: A1B2C3D4E5" style="text-transform: uppercase;">
-                    <div class="form-hint">Xcode 签名证书或 Apple Developer 账号中的 10 位 Team ID</div>
-                </div>
-                <div>
-                    <label class="form-label">iOS Bundle ID (应用包名)</label>
-                    <input type="text" class="input-box" id="apple_bundle_id_input" name="apple_bundle_id" value="{{ apple_bundle_id or '' }}" placeholder="例如: com.example.app">
-                    <div class="form-hint">原生 iOS App 的 Bundle Identifier</div>
-                </div>
-            </div>
-            <div class="form-hint" id="apple_app_id_preview">
-                {% if apple_team_id and apple_bundle_id %}
-                当前合并后的 Apple App ID：<code>{{ apple_team_id }}.{{ apple_bundle_id }}</code>（保存后自动同步 AASA，且新增域名开启 Apple Passkey 时默认复用）
-                {% else %}
-                留空表示暂不配置默认 iOS App；同时填写 Team ID 与 Bundle ID 保存后，将自动生成 <code>/.well-known/apple-app-site-association</code> 并在域名开启 Apple Passkey 时默认复用。
-                {% endif %}
+            <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label">Apple Team ID (10位开发者标识)</label>
+                <input type="text" class="input-box" id="apple_team_id_input" name="apple_team_id" value="{{ apple_team_id or '' }}" maxlength="10" placeholder="例如: A1B2C3D4E5" style="text-transform: uppercase;">
+                <div class="form-hint">同一开发者账号下的所有原生 iOS App 共用此 Team ID；各应用独立的 Bundle ID 请在「域名 -> 添加认证」或「站点详情」中勾选 Apple 原生 Passkey 后填写。</div>
             </div>
         </div>
 
@@ -181,33 +167,6 @@
         </button>
     </form>
 </div>
-
-<script>
-(function() {
-    var teamEl = document.getElementById('apple_team_id_input');
-    var bundleEl = document.getElementById('apple_bundle_id_input');
-    var previewEl = document.getElementById('apple_app_id_preview');
-    if (!teamEl || !bundleEl || !previewEl) return;
-    function updatePreview() {
-        var t = (teamEl.value || '').trim().toUpperCase();
-        var b = (bundleEl.value || '').trim();
-        previewEl.textContent = '';
-        if (t && b) {
-            previewEl.appendChild(document.createTextNode('当前合并后的 Apple App ID：'));
-            var code = document.createElement('code');
-            code.textContent = t + '.' + b;
-            previewEl.appendChild(code);
-            previewEl.appendChild(document.createTextNode('（保存后自动同步 AASA，且新增域名开启 Apple Passkey 时默认复用）'));
-        } else if (t || b) {
-            previewEl.textContent = '⚠️ Team ID 与 Bundle ID 需要同时填写，或同时留空以清空配置。';
-        } else {
-            previewEl.textContent = '留空表示暂不配置默认 iOS App；同时填写 Team ID 与 Bundle ID 保存后，将自动同步 AASA 并在域名开启 Apple Passkey 时默认复用。';
-        }
-    }
-    teamEl.addEventListener('input', updatePreview);
-    bundleEl.addEventListener('input', updatePreview);
-})();
-</script>
 
 <!-- Floating Glass Dock -->
 <nav class="dock">

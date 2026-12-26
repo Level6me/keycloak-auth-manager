@@ -336,7 +336,7 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             mock_cmd.assert_not_called()
 
     def test_settings_apple_team_and_bundle_id(self):
-        """验证 /settings 页面 Apple Team ID 与 Bundle ID 的回显、校验、持久化与 AASA 自动同步/清理"""
+        """验证全局 Apple Team ID 设置回显/校验/持久化，以及站点级 iOS Bundle ID 自动拼接并同步 AASA"""
         import tempfile
         import app as kam_app
         from unittest.mock import patch
@@ -348,7 +348,7 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             root_conf = os.path.join(proxy_dir, "root.conf")
             aasa_conf = os.path.join(proxy_dir, "aasa.conf")
 
-            # 1. 兼容旧版仅存 apple_webcredentials_apps 的配置，GET /settings 自动拆分回显
+            # 1. 兼容旧版仅存 apple_webcredentials_apps 的配置，GET /settings 与 GET / 自动回显全局 Team ID
             with open(tmp_cfg, "w", encoding="utf-8") as f:
                 json.dump({"apple_webcredentials_apps": ["A1B2C3D4E5.com.example.old"]}, f)
 
@@ -366,49 +366,47 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertEqual(resp_get.status_code, 200)
                     body = resp_get.get_data(as_text=True)
                     self.assertIn('value="A1B2C3D4E5"', body)
-                    self.assertIn('value="com.example.old"', body)
+                    self.assertNotIn('id="apple_bundle_id_input"', body)
 
-                    # 同时验证首页 SPA 的 #p-settings 也能正确回显 Apple Team ID 与 Bundle ID
                     resp_home = client.get("/")
                     self.assertEqual(resp_home.status_code, 200)
                     home_body = resp_home.get_data(as_text=True)
                     self.assertIn('id="set_apple_team_id"', home_body)
                     self.assertIn('value="A1B2C3D4E5"', home_body)
-                    self.assertIn('value="com.example.old"', home_body)
+                    self.assertIn('id="add_apple_bundle_id"', home_body)
+                    self.assertIn('id="modalAppleBundleId"', home_body)
 
-                # 2. 保存新的 Team ID（小写自动转大写）与 Bundle ID，触发 AASA 写入
+                # 2. 保存全局 Team ID（小写自动转大写），结合站点级 apple_bundle_id 自动拼接并同步 AASA
+                site_data = {
+                    "app1.example.com": {"apple_passkey": True, "apple_bundle_id": "com.example.app1"},
+                    "app2.example.com": {"apple_passkey": True, "apple_bundle_id": "com.example.app2"},
+                }
                 with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://sso.example.com")), \
                      patch.object(kam_app, "_get_effective_webauthn_rp_id", return_value="sso.example.com"), \
                      patch.object(kam_app, "get_proxy_conf_path", return_value=root_conf), \
-                     patch.object(kam_app, "load_data", return_value={}), \
+                     patch.object(kam_app, "load_data", return_value=site_data), \
                      patch.object(kam_app, "load_oidc_clients", return_value={}):
-                    kam_app._save_settings_from_dict({
-                        "apple_team_id": "ab12cd34ef",
-                        "apple_bundle_id": "com.example.newapp",
-                    })
+                    kam_app._save_settings_from_dict({"apple_team_id": "ab12cd34ef"})
                     with open(tmp_cfg, "r", encoding="utf-8") as f:
                         saved = json.load(f)
                     self.assertEqual(saved["apple_team_id"], "AB12CD34EF")
-                    self.assertEqual(saved["apple_bundle_id"], "com.example.newapp")
-                    self.assertEqual(saved["apple_webcredentials_apps"], ["AB12CD34EF.com.example.newapp"])
                     self.assertTrue(os.path.exists(aasa_conf))
                     with open(aasa_conf, "r", encoding="utf-8") as af:
-                        self.assertIn("AB12CD34EF.com.example.newapp", af.read())
+                        aasa_txt = af.read()
+                    self.assertIn("AB12CD34EF.com.example.app1", aasa_txt)
+                    self.assertIn("AB12CD34EF.com.example.app2", aasa_txt)
 
-                    # 3. 非法输入拦截：只填一项或 Team ID 长度不对
-                    with self.assertRaises(ValueError):
-                        kam_app._save_settings_from_dict({"apple_team_id": "AB12CD34EF", "apple_bundle_id": ""})
-                    with self.assertRaises(ValueError):
-                        kam_app._save_settings_from_dict({"apple_team_id": "SHORT", "apple_bundle_id": "com.example.newapp"})
+                    # 验证站点级解析：支持纯 Bundle ID 自动拼接，也兼容完整 TeamID.BundleID
+                    b1, a1, e1 = kam_app._resolve_site_apple_app_id("com.example.app3")
+                    self.assertIsNone(e1)
+                    self.assertEqual((b1, a1), ("com.example.app3", "AB12CD34EF.com.example.app3"))
+                    b2, a2, e2 = kam_app._resolve_site_apple_app_id("ZY98XW76VU.com.other.app")
+                    self.assertIsNone(e2)
+                    self.assertEqual((b2, a2), ("com.other.app", "ZY98XW76VU.com.other.app"))
 
-                    # 4. 同时留空保存：清空全局配置并清理旧 aasa.conf
-                    kam_app._save_settings_from_dict({"apple_team_id": "", "apple_bundle_id": ""})
-                    with open(tmp_cfg, "r", encoding="utf-8") as f:
-                        cleared = json.load(f)
-                    self.assertEqual(cleared["apple_team_id"], "")
-                    self.assertEqual(cleared["apple_bundle_id"], "")
-                    self.assertEqual(cleared["apple_webcredentials_apps"], [])
-                    self.assertFalse(os.path.exists(aasa_conf))
+                    # 3. 非法 Team ID 拦截
+                    with self.assertRaises(ValueError):
+                        kam_app._save_settings_from_dict({"apple_team_id": "SHORT"})
             finally:
                 kam_app.CONFIG_FILE = orig_cfg
 

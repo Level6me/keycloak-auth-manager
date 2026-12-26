@@ -3834,12 +3834,12 @@ def do_apply_ssl(domain, acme_id, dns_id=None):
     return True, task_id
 
 def _extract_primary_apple_app(cfg):
-    """从配置中提取默认的 Apple Team ID 与 Bundle ID（兼容旧版仅存 apple_webcredentials_apps 的配置）"""
+    """从配置中提取全局 Apple Team ID 与兼容旧版的 Bundle ID"""
     if not isinstance(cfg, dict):
         return "", ""
     team_id = str(cfg.get("apple_team_id") or "").strip().upper()
     bundle_id = str(cfg.get("apple_bundle_id") or "").strip()
-    if team_id and bundle_id:
+    if team_id:
         return team_id, bundle_id
     apps = cfg.get("apple_webcredentials_apps") or []
     if isinstance(apps, list):
@@ -3849,6 +3849,26 @@ def _extract_primary_apple_app(cfg):
                 parts = s.split(".", 1)
                 return parts[0].upper(), parts[1]
     return team_id, bundle_id
+
+
+def _resolve_site_apple_app_id(raw_value, cfg=None):
+    """解析站点的 iOS Bundle ID（或完整 TeamID.BundleID），与全局 Apple Team ID 组合校验"""
+    val = str(raw_value or "").strip()
+    if not val:
+        return "", "", None
+    # 向下兼容直接粘贴完整的 TeamID.BundleID
+    if _APPLE_APP_ID_RE.fullmatch(val):
+        parts = val.split(".", 1)
+        return parts[1], f"{parts[0].upper()}.{parts[1]}", None
+    if cfg is None:
+        cfg = _read_json_file_safe(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
+    global_team, _ = _extract_primary_apple_app(cfg)
+    if not global_team or not re.fullmatch(r"^[A-Z0-9]{10}$", global_team):
+        return "", "", "请先在「系统设置」中配置全局 10 位 Apple Team ID（或直接填写完整 TeamID.BundleID）"
+    combined = f"{global_team}.{val}"
+    if not _APPLE_APP_ID_RE.fullmatch(combined):
+        return "", "", "iOS Bundle ID 格式非法（例如 com.example.app）"
+    return val, combined, None
 
 
 def _save_settings_from_dict(form_dict):
@@ -3862,9 +3882,7 @@ def _save_settings_from_dict(form_dict):
         old_kc_url = cfg.get("keycloak_url", "")
         old_kc_admin = cfg.get("keycloak_admin", "")
         old_ttl_days = int(cfg.get("session_ttl_days", 30))
-        old_apple_apps = list(cfg.get("apple_webcredentials_apps") or []) if isinstance(cfg.get("apple_webcredentials_apps"), list) else []
-        old_team_id, old_bundle_id = _extract_primary_apple_app(cfg)
-        old_primary_app = f"{old_team_id}.{old_bundle_id}" if (old_team_id and old_bundle_id) else ""
+        old_team_id, _ = _extract_primary_apple_app(cfg)
 
         if form_dict.get('web_port'):
             cfg['web_port'] = int(form_dict['web_port'])
@@ -3898,31 +3916,13 @@ def _save_settings_from_dict(form_dict):
         if form_dict.get('console_username'):
             cfg['console_username'] = form_dict['console_username'].strip()
 
-        # Apple 原生 Passkey 全局配置（Team ID + Bundle ID -> apple_webcredentials_apps）
-        if ('apple_team_id' in form_dict) or ('apple_bundle_id' in form_dict):
+        # Apple 原生 Passkey 全局配置（仅保存全局 Team ID；各应用 Bundle ID 按站点配置）
+        if 'apple_team_id' in form_dict:
             raw_team = str(form_dict.get('apple_team_id', '') or '').strip().upper()
-            raw_bundle = str(form_dict.get('apple_bundle_id', '') or '').strip()
-            if bool(raw_team) != bool(raw_bundle):
-                raise ValueError("Apple Team ID 与 Bundle ID 需同时填写，或同时留空以清空")
-            extra_apps = [
-                str(a).strip() for a in old_apple_apps
-                if _APPLE_APP_ID_RE.fullmatch(str(a or '').strip()) and str(a).strip() != old_primary_app
-            ]
-            if raw_team and raw_bundle:
-                if not re.fullmatch(r"^[A-Z0-9]{10}$", raw_team):
-                    raise ValueError("Apple Team ID 格式无效，应为 10 位大写字母或数字（例如 A1B2C3D4E5）")
-                combined_app_id = f"{raw_team}.{raw_bundle}"
-                if not _APPLE_APP_ID_RE.fullmatch(combined_app_id):
-                    raise ValueError("Apple Bundle ID 格式无效（例如 com.example.app）")
-                cfg['apple_team_id'] = raw_team
-                cfg['apple_bundle_id'] = raw_bundle
-                new_apps = [combined_app_id] + [a for a in extra_apps if a != combined_app_id]
-            else:
-                cfg['apple_team_id'] = ""
-                cfg['apple_bundle_id'] = ""
-                new_apps = extra_apps
-            cfg['apple_webcredentials_apps'] = new_apps
-            if new_apps != old_apple_apps or raw_team != old_team_id or raw_bundle != old_bundle_id:
+            if raw_team and not re.fullmatch(r"^[A-Z0-9]{10}$", raw_team):
+                raise ValueError("Apple Team ID 格式无效，应为 10 位大写字母或数字（例如 A1B2C3D4E5）")
+            cfg['apple_team_id'] = raw_team
+            if raw_team != old_team_id:
                 apple_changed = True
 
         # 加密敏感凭据
@@ -4268,11 +4268,14 @@ def api_create():
     allow_passkey = request.form.get('allow_passkey', 'true').lower() in ['true', '1', 'on']
     allow_password = request.form.get('allow_password', 'true').lower() in ['true', '1', 'on']
     apple_passkey = request.form.get('apple_passkey', 'false').lower() in ['true', '1', 'on']
-    apple_app_id = request.form.get('apple_app_id', '').strip()
+    raw_apple_bundle = (request.form.get('apple_bundle_id') or request.form.get('apple_app_id') or '').strip()
     if apple_passkey and not allow_passkey:
         return jsonify({"success": False, "error": "启用 Apple 原生 Passkey 认证需同时开启 Passkey (WebAuthn) 认证"}), 400
-    if apple_passkey and apple_app_id and not _APPLE_APP_ID_RE.fullmatch(apple_app_id):
-        return jsonify({"success": False, "error": "Apple App ID 格式非法（需为 10 位 TeamID.BundleID）"}), 400
+    apple_bundle_id, apple_app_id = '', ''
+    if apple_passkey and raw_apple_bundle:
+        apple_bundle_id, apple_app_id, apple_err = _resolve_site_apple_app_id(raw_apple_bundle)
+        if apple_err:
+            return jsonify({"success": False, "error": apple_err}), 400
     if not allow_passkey and not allow_password:
         return jsonify({"success": False, "error": "必须至少启用一种登录认证方式（Passkey 或密码）"}), 400
 
@@ -4334,12 +4337,13 @@ def api_create():
             'allow_passkey': allow_passkey,
             'allow_password': allow_password,
             'apple_passkey': apple_passkey,
+            'apple_bundle_id': apple_bundle_id if apple_passkey else '',
             'apple_app_id': apple_app_id if apple_passkey else '',
             'bypass_paths': bypass_paths
         }
         save_data(fresh_data)
     sync_site_policy_to_keycloak_theme()
-    if apple_passkey and apple_app_id:
+    if apple_passkey and (apple_app_id or apple_bundle_id):
         sync_all_apple_aasa_configs(reload_nginx=False)
 
     # 3. 极速生成 Nginx / OpenResty 反代配置（根据纯 Passkey 还是混合模式精准连接对应代理池端口）
@@ -5508,6 +5512,8 @@ def api_update_domain_auth_methods(domain):
         allow_passkey = request.form.get('allow_passkey', 'true').lower() == 'true'
         allow_password = request.form.get('allow_password', 'true').lower() == 'true'
         apple_passkey_raw = request.form.get('apple_passkey')
+        has_bundle_param = ('apple_bundle_id' in request.form) or ('apple_app_id' in request.form)
+        raw_apple_bundle = (request.form.get('apple_bundle_id') if 'apple_bundle_id' in request.form else request.form.get('apple_app_id', '')).strip()
 
         if not allow_passkey and not allow_password:
             return jsonify({"success": False, "error": "必须至少保留一种登录认证方式（Passkey 或密码）"})
@@ -5520,6 +5526,19 @@ def api_update_domain_auth_methods(domain):
             auth['apple_passkey'] = (apple_passkey_raw.lower() == 'true') and allow_passkey
         elif not allow_passkey:
             auth['apple_passkey'] = False
+
+        apple_aasa_dirty = (bool(original_auth.get('apple_passkey')) != bool(auth.get('apple_passkey')))
+        if has_bundle_param:
+            if auth.get('apple_passkey') and raw_apple_bundle:
+                b_id, a_id, b_err = _resolve_site_apple_app_id(raw_apple_bundle)
+                if b_err:
+                    return jsonify({"success": False, "error": b_err}), 400
+                auth['apple_bundle_id'] = b_id
+                auth['apple_app_id'] = a_id
+            else:
+                auth['apple_bundle_id'] = ''
+                auth['apple_app_id'] = ''
+            apple_aasa_dirty = True
 
         oauth_port, client_id, container_name = get_domain_sso_profile({
             'allow_passkey': allow_passkey,
@@ -5555,12 +5574,16 @@ def api_update_domain_auth_methods(domain):
             if domain in data:
                 data[domain]['nginx_config'] = new_conf
                 save_data(data)
+        if apple_aasa_dirty:
+            sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
         log(f"域名 {domain} 登录方式策略已更新 (Passkey: {allow_passkey}, Password: {allow_password}, Port: {oauth_port})")
         return jsonify({
             "success": True,
             "allow_passkey": allow_passkey,
             "allow_password": allow_password,
             "apple_passkey": bool(data.get(domain, {}).get('apple_passkey', False)),
+            "apple_bundle_id": data.get(domain, {}).get('apple_bundle_id', ''),
+            "apple_app_id": data.get(domain, {}).get('apple_app_id', ''),
             "oauth_port": oauth_port,
             "nginx_config": new_conf
         })
@@ -7063,11 +7086,13 @@ def sync_all_apple_aasa_configs(reload_nginx=True):
             if is_valid_domain(dl) and app_id not in domain_apps[dl]:
                 domain_apps[dl].append(app_id)
 
-    # 2.5 聚合站点配置中勾选了 apple_passkey 且填写了 apple_app_id 的条目
+    # 2.5 聚合站点配置中勾选了 apple_passkey 且填写了 apple_bundle_id / apple_app_id 的条目
+    global_team, _ = _extract_primary_apple_app(cfg)
     for site_dom, site_cfg in (load_data() or {}).items():
         if not isinstance(site_cfg, dict) or not site_cfg.get("apple_passkey"):
             continue
-        app_id = str(site_cfg.get("apple_app_id") or "").strip()
+        bundle_id = str(site_cfg.get("apple_bundle_id") or "").strip()
+        app_id = f"{global_team}.{bundle_id}" if (global_team and bundle_id) else str(site_cfg.get("apple_app_id") or "").strip()
         if not _APPLE_APP_ID_RE.fullmatch(app_id):
             continue
         for d in filter(None, {site_dom, kc_host, rp_id}):
