@@ -2590,8 +2590,7 @@ if #cookies_to_add > 0 then
 end
 """
 
-        lua_files_to_write["clear_content_length.lua"] = """ngx.req.clear_header("Content-Length")
-"""
+        lua_files_to_remove.append("clear_content_length.lua")
 
         lua_files_to_write["clear_auth_headers.lua"] = """local spoofed = {
     "X-User",
@@ -2641,10 +2640,10 @@ location ^~ /oauth2/ {
 location = /oauth2/auth {
     internal;
 """ + proto_detect_directive + """
-    rewrite_by_lua_file """ + lua_container_dir + """/clear_content_length.lua;
     error_page 500 502 503 504 = @auth_error;
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """/oauth2/auth;
     proxy_pass_request_body off;
+    proxy_set_header Content-Length 0;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Host $host;
     proxy_set_header X-Scheme $real_proto;
@@ -4974,6 +4973,9 @@ def api_update_domain_target(domain):
         with _data_lock:
             data = load_data()
             if domain in data:
+                data[domain]['target_host'] = target_host
+                data[domain]['target_port'] = target_port
+                data[domain]['port'] = target_port
                 data[domain]['nginx_config'] = new_conf
                 save_data(data)
         _audit_1panel_site_security(domain, target_host, target_port)

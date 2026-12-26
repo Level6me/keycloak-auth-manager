@@ -398,6 +398,8 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 conf_txt = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
                 self.assertNotIn("_by_lua_block", conf_txt)
                 self.assertNotIn('""', conf_txt)
+                self.assertNotIn("clear_content_length.lua", conf_txt)
+                self.assertIn("proxy_set_header Content-Length 0;", conf_txt)
                 self.assertIn("set_by_lua_file $real_proto", conf_txt)
                 self.assertIn("rewrite_by_lua_file", conf_txt)
                 self.assertIn("access_by_lua_file", conf_txt)
@@ -959,6 +961,25 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                      patch.object(kam_app, "call_1panel_api", side_effect=fake_1panel):
                     self.assertTrue(kam_app.toggle_nginx_ssl("build.example.com", True, ssl_id=21))
                     self.assertTrue(os.path.exists(os.path.join(site_dir, "lua", "real_proto.lua")))
+
+            # 6. 验证 /api/domain/<domain>/target 正确持久化 target_host 和 target_port 到 data.json
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_data = os.path.join(tmpdir, "data.json")
+                with open(tmp_data, "w", encoding="utf-8") as df:
+                    json.dump({"build.example.com": {"target_host": "10.0.0.1", "target_port": 8080, "port": 8080, "oauth_port": 4181, "auth_enabled": True, "proxy_enabled": True}}, df)
+                with patch.object(kam_app, "DATA_FILE", tmp_data), \
+                     patch.object(kam_app, "update_nginx_config", return_value="location / { proxy_pass http://10.0.0.2:9090; }"), \
+                     patch.object(kam_app, "_audit_1panel_site_security"):
+                    res_t = client.post(
+                        "/api/domain/build.example.com/target",
+                        data={"target_host": "10.0.0.2", "target_port": "9090", "_csrf_token": "tok"}
+                    )
+                    self.assertEqual(res_t.status_code, 200)
+                    body_t = json.loads(res_t.get_data(as_text=True))
+                    self.assertTrue(body_t["success"])
+                    saved_d = kam_app.load_data()
+                    self.assertEqual(saved_d["build.example.com"]["target_host"], "10.0.0.2")
+                    self.assertEqual(saved_d["build.example.com"]["target_port"], 9090)
 
 if __name__ == '__main__':
     unittest.main()

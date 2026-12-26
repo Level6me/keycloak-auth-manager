@@ -444,7 +444,13 @@ async function saveTargetPortAjax() {
             method: 'POST',
             body: formData
         });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data = null;
+        try {
+            data = JSON.parse(rawText);
+        } catch (_parseErr) {
+            throw new Error(`HTTP ${res.status} (${rawText.trim().slice(0, 80) || '非 JSON 响应'})`);
+        }
         if (btn) {
             btn.disabled = false;
             btn.textContent = '💾 保存';
