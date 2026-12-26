@@ -180,6 +180,17 @@
     </style>
 
     <div class="card">
+        <div class="card-header" style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span class="card-title">免认证路径</span>
+            <div style="display: flex; gap: 6px;">
+                <button type="button" class="pill-btn" onclick="addBypassPathRow('pageBypassPathsList')" style="padding: 3px 10px; font-size: 12px;">+ 添加</button>
+                <button type="button" class="btn accent sm" id="btnPageSaveBypassPaths" onclick="savePageBypassPathsAjax()" style="padding: 4px 12px; font-size: 12px;">保存</button>
+            </div>
+        </div>
+        <div id="pageBypassPathsList" style="display: flex; flex-direction: column; gap: 8px;"></div>
+    </div>
+
+    <div class="card">
         <div class="card-header">
             <span class="card-title">📋 认证与代理配置</span>
             <span class="badge accent">🚀 全局 SSO 单容器共享</span>
@@ -329,7 +340,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 method: 'POST',
                 body: formData
             })
-            .then(res => res.json())
+            .then(safeParseJsonResponse)
             .then(data => {
                 toggle.disabled = false;
                 if (data.success) {
@@ -365,7 +376,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 toggle.disabled = false;
                 toggle.checked = !enabled;
                 status.textContent = enabled ? "已关闭" : "已开启";
-                showToast("网络通信发生异常", 'error');
+                showToast("网络通信发生异常: " + (err && err.message ? err.message : err), 'error');
             });
         });
     }
@@ -393,7 +404,7 @@ function setAuthMode(allowPasskey, allowPassword) {
     fd.append('_csrf_token', document.cookie.match(/csrf_token=([^;]+)/)?.[1] || '{{ session.get("csrf_token", "") }}');
 
     fetch('/api/domain/{{ domain }}/auth_methods', { method: 'POST', body: fd })
-        .then(r => r.json())
+        .then(safeParseJsonResponse)
         .then(data => {
             saving.style.display = 'none';
             if (data.success) {
@@ -406,9 +417,9 @@ function setAuthMode(allowPasskey, allowPassword) {
                 showToast('❌ 保存失败：' + (data.error || '未知错误'), 'error');
             }
         })
-        .catch(() => {
+        .catch((err) => {
             saving.style.display = 'none';
-            showToast('❌ 网络异常，请重试', 'error');
+            showToast('❌ 网络异常：' + (err && err.message ? err.message : '请重试'), 'error');
         });
 }
 function togglePageEditTarget(isEditing) {
@@ -442,7 +453,7 @@ function savePageTargetPortAjax() {
     fd.append('_csrf_token', document.cookie.match(/csrf_token=([^;]+)/)?.[1] || '{{ session.get("csrf_token", "") }}');
 
     fetch('/api/domain/{{ domain }}/target', { method: 'POST', body: fd })
-        .then(r => r.json())
+        .then(safeParseJsonResponse)
         .then(data => {
             if (btn) {
                 btn.disabled = false;
@@ -466,23 +477,57 @@ function savePageTargetPortAjax() {
                 btn.disabled = false;
                 btn.textContent = '💾 保存';
             }
-            showToast('❌ 网络异常，请重试', 'error');
+            showToast('❌ 网络异常：' + (err && err.message ? err.message : '请重试'), 'error');
         });
 }
 
-function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-
 let currentDomainSslId = {{ auth.get('ssl_id', 0)|tojson }};
+let currentDomainBypassPaths = {{ auth.get('bypass_paths', [])|tojson }};
+
+async function savePageBypassPathsAjax() {
+    const collected = collectBypassPathRows('pageBypassPathsList');
+    if (collected.error) {
+        showToast(collected.error, 'warning');
+        return;
+    }
+    const btn = document.getElementById('btnPageSaveBypassPaths');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = '保存中...';
+    }
+    try {
+        const fd = new FormData();
+        fd.append('bypass_paths', JSON.stringify(collected.items));
+        fd.append('_csrf_token', getCsrfToken() || '{{ session.get("csrf_token", "") }}');
+        const res = await fetch('/api/domain/{{ domain }}/bypass_paths', { method: 'POST', body: fd });
+        const data = await safeParseJsonResponse(res);
+        if (data.success) {
+            currentDomainBypassPaths = data.bypass_paths || [];
+            renderBypassPathRows('pageBypassPathsList', currentDomainBypassPaths);
+            if (data.nginx_config) {
+                const pre = document.getElementById('nginxPre');
+                if (pre) pre.textContent = data.nginx_config;
+            }
+            showToast('免认证路径已更新', 'success');
+        } else {
+            showToast('保存失败: ' + (data.error || '未知错误'), 'error');
+        }
+    } catch (e) {
+        showToast('网络通信异常: ' + e.message, 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '保存';
+        }
+    }
+}
 
 async function loadDetailSslCerts() {
     const select = document.getElementById('detailSelectSslCert');
     if (!select) return;
     try {
         const res = await fetch('/api/ssl/certificates');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (!res.ok || data.success === false) {
             select.innerHTML = `<option value="0">加载失败: ${escapeHtml(data.error || '1Panel API 不可用')}</option>`;
             return;
@@ -511,19 +556,22 @@ async function handlePageSslCertChange(sslId) {
 
     try {
         const res = await fetch('/api/domain/{{ domain }}/ssl_cert', { method: 'POST', body: fd });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             showToast('✅ 绑定证书已更新', 'success');
         } else {
             showToast('❌ 更新失败: ' + (data.error || '未知错误'), 'error');
         }
     } catch (e) {
-        showToast('❌ 网络通信异常', 'error');
+        showToast('❌ 网络通信异常: ' + (e && e.message ? e.message : e), 'error');
     }
 }
 
 document.addEventListener('DOMContentLoaded', function() {
     loadDetailSslCerts();
+    if (typeof renderBypassPathRows === 'function') {
+        renderBypassPathRows('pageBypassPathsList', currentDomainBypassPaths || []);
+    }
 });
 </script>
 </body>

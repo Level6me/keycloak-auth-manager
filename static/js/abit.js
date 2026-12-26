@@ -6,6 +6,21 @@ function getCsrfToken() {
     const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
     return m ? decodeURIComponent(m[1]) : '';
 }
+window.getCsrfToken = getCsrfToken;
+
+async function safeParseJsonResponse(res) {
+    const rawText = await res.text();
+    try {
+        return JSON.parse(rawText);
+    } catch (_e) {
+        if (res.status === 401 || (res.redirected && String(res.url || '').includes('/login')) || /<form[^>]+action="\/login"/i.test(rawText)) {
+            throw new Error('登录态已过期，请刷新页面重新登录');
+        }
+        const snippet = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        throw new Error(`HTTP ${res.status}${snippet ? ' (' + snippet + ')' : ''}`);
+    }
+}
+window.safeParseJsonResponse = safeParseJsonResponse;
 
 function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -203,7 +218,7 @@ async function loadDomainsAjax(silent = false) {
     try {
         const res = await fetch('/api/list');
         if (!res.ok) return;
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         cachedDomainsData = data;
         renderDomainsUI(data);
         if (!silent) {
@@ -645,7 +660,7 @@ async function handleModalToggle(feature, enabled, checkboxEl) {
             method: 'POST',
             body: formData
         });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         checkboxEl.disabled = false;
 
         if (data.success) {
@@ -681,7 +696,7 @@ async function populateModalDomainSslCerts(selectedSslId = 0) {
     if (certs.length === 0) {
         try {
             const res = await fetch('/api/ssl/certificates');
-            const data = await res.json();
+            const data = await safeParseJsonResponse(res);
             if (data.success && data.certificates) {
                 cachedSslCertificates = data.certificates;
                 certs = data.certificates;
@@ -715,7 +730,7 @@ async function handleDomainSslCertChange(sslId) {
 
     try {
         const res = await fetch(`/api/domain/${domain}/ssl_cert`, { method: 'POST', body: fd });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             if (cachedDomainsData[domain]) {
                 cachedDomainsData[domain].ssl_id = targetSslId;
@@ -837,7 +852,7 @@ async function deleteDomainAjax(domain) {
         let msg = `已成功删除域名 ${domain}`;
         if (res.ok) {
             try {
-                const data = await res.json();
+                const data = await safeParseJsonResponse(res);
                 if (data && data.msg) msg = data.msg;
             } catch (_) {}
             showToast(msg, 'success');
@@ -882,7 +897,7 @@ function startFallbackLogPolling(containerId) {
         try {
             const res = await fetch(`/api/logs/poll?last_id=${lastLogId}`);
             if (res.ok) {
-                const data = await res.json();
+                const data = await safeParseJsonResponse(res);
                 if (data.logs && data.logs.length > 0) {
                     data.logs.forEach(entry => appendLogLine(containerId, entry.text));
                 }
@@ -1019,7 +1034,7 @@ async function loadUsersAjax(silent = false, force = false) {
     try {
         const res = await fetch(`/api/users${force ? '?force=true' : ''}`);
         if (!res.ok) throw new Error('网络请求失败');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (loadingTip) loadingTip.style.display = 'none';
 
         if (data.success) {
@@ -1327,7 +1342,7 @@ async function submitAddUser(e) {
 
     try {
         const res = await fetch('/api/users/create', { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         btn.disabled = false;
         btn.textContent = '🚀 确认创建用户';
 
@@ -1363,7 +1378,7 @@ async function toggleUserStatus(userId, enabled, switchEl) {
 
     try {
         const res = await fetch(`/api/users/${userId}/toggle`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (switchEl) switchEl.disabled = false;
 
         if (data.success) {
@@ -1412,7 +1427,7 @@ async function deleteUserAjax(userId, username) {
 
     try {
         const res = await fetch(`/api/users/${userId}/delete`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             showToast(`用户 ${username} 已成功删除`, 'success');
             loadUsersAjax(true, true);
@@ -1493,7 +1508,7 @@ async function submitResetUser(e) {
 
     try {
         const res = await fetch(`/api/users/${userId}/reset_password`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '💾 保存并应用';
@@ -1532,7 +1547,7 @@ async function openUserRolesModal(userId, username) {
         const userObj = (cachedUsersData || []).find(u => u.id === userId);
         const userRoles = userObj ? (userObj.roles || []) : [];
 
-        const rolesRes = await fetch('/api/roles').then(r => r.json());
+        const rolesRes = await fetch('/api/roles').then(safeParseJsonResponse);
 
         if (rolesRes && rolesRes.success && Array.isArray(rolesRes.roles)) {
             container.innerHTML = '';
@@ -1589,7 +1604,7 @@ async function submitUserRoles(e) {
 
     try {
         const res = await fetch(`/api/users/${userId}/roles`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '💾 更新角色权限';
@@ -1678,7 +1693,7 @@ async function openUserSitesModal(userId, username) {
     try {
         const res = await fetch('/api/list');
         if (res.ok) {
-            const domainsData = await res.json();
+            const domainsData = await safeParseJsonResponse(res);
             cachedDomainsData = domainsData || {};
             cachedDomainsForSitesModal = Object.keys(domainsData || {});
             renderSiteCheckboxes(cachedDomainsForSitesModal);
@@ -1759,7 +1774,7 @@ async function submitUserSites(e) {
 
     try {
         const res = await fetch(`/api/users/${userId}/sites`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '💾 保存并应用权限';
@@ -1923,7 +1938,7 @@ async function loadOidcClientsAjax(silent = false) {
 
     try {
         const res = await fetch('/api/oidc/clients');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
 
         if (loadingTip) loadingTip.style.display = 'none';
 
@@ -2241,7 +2256,7 @@ async function submitEditOidcClientForm(event) {
             method: 'PUT',
             body: formData
         });
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (result.success) {
             showToast(result.msg || '客户端配置已更新！', 'success');
             closeEditOidcClientModal();
@@ -2289,7 +2304,7 @@ async function submitAddOidcClientForm(e) {
 
     try {
         const res = await fetch('/api/oidc/clients', { method: 'POST', body: formData });
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
 
         if (result.success) {
             showToast(result.msg || '客户端创建成功！', 'success');
@@ -2321,7 +2336,7 @@ async function regenerateOidcSecret(clientId) {
             method: 'POST',
             body: formData
         });
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (result.success) {
             showToast('Client Secret 已成功重置！', 'success');
             await loadOidcClientsAjax(true);
@@ -2351,7 +2366,7 @@ async function deleteOidcClientAjax(clientId, appName) {
             },
             body: formData
         });
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (result.success) {
             showToast(result.msg || '应用已成功删除！', 'success');
             await loadOidcClientsAjax(true);
@@ -2476,7 +2491,7 @@ async function loadSslCertificatesAjax(silent = false) {
     try {
         const res = await fetch('/api/ssl/certificates');
         if (!res.ok) throw new Error('网络请求失败');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (loadingTip) loadingTip.style.display = 'none';
 
         if (data.success) {
@@ -2862,7 +2877,7 @@ async function submitImportSslModal(e) {
 
     try {
         const res = await fetch('/api/ssl/import', { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '🚀 确认导入证书';
@@ -2931,7 +2946,7 @@ function toggleModalSSLDNSSection(val) {
 async function loadModalSSLAccounts() {
     try {
         const acmeRes = await fetch('/api/acme_accounts');
-        const acmes = await acmeRes.json();
+        const acmes = await safeParseJsonResponse(acmeRes);
         const select = document.getElementById('modal_ssl_acme_account');
         select.innerHTML = '';
         acmes.forEach(acc => {
@@ -2942,7 +2957,7 @@ async function loadModalSSLAccounts() {
         });
 
         const dnsRes = await fetch('/api/dns_accounts');
-        const dnss = await dnsRes.json();
+        const dnss = await safeParseJsonResponse(dnsRes);
         const dnsSelect = document.getElementById('modal_ssl_dns_account');
         dnsSelect.innerHTML = '';
         dnss.forEach(acc => {
@@ -2985,7 +3000,7 @@ async function submitApplySslModal(e) {
 
     try {
         const res = await fetch('/api/apply_ssl', { method: 'POST', body: formData });
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (btn) {
             btn.disabled = false;
             btn.textContent = '🚀 开始后台申请';
@@ -3032,7 +3047,7 @@ function openSslTaskDetailModal(taskId) {
 async function fetchSslTaskStatus(taskId) {
     try {
         const res = await fetch(`/api/ssl/task/${taskId}`);
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success && data.task) {
             const task = data.task;
             updateSslDetailModalHeader(task.status, task.domain, task.updated_at, task.task_id);
@@ -3054,7 +3069,7 @@ async function openSslItemLogModal(sslId, domain) {
 
     try {
         const res = await fetch(`/api/ssl/logs/${sslId}`);
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success && data.logs) {
             renderSslModalLogs(data.logs);
         } else {
@@ -3133,7 +3148,7 @@ async function cancelSslTaskAjax(taskId) {
     formData.append('_csrf_token', token);
     try {
         const res = await fetch(`/api/ssl/cancel/${taskId}`, { method: 'POST', body: formData });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             showToast('已取消证书申请任务', 'info');
             await loadSslCertificatesAjax(true);

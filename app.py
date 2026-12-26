@@ -3184,6 +3184,7 @@ def _audit_1panel_site_security(domain, target_host, target_port):
     try:
         domain_clean = (domain or "").strip().lower()
         conf_dirs = [
+            "/opt/1panel/www/conf.d",
             "/opt/1panel/apps/openresty/openresty/conf/conf.d",
             "/opt/1panel/conf/conf.d",
         ]
@@ -3541,6 +3542,7 @@ def _ssl_background_worker(task_id, domain, acme_id, dns_id):
             return
 
         task_log("正在将证书绑定到反代网站并开启 HTTPS...")
+        _ensure_1panel_parser_compatible_proxy_conf(domain)
         ws_res = call_1panel_api("/api/v1/websites/search", "POST", {"page": 1, "pageSize": 10, "info": domain, "orderBy": "created_at", "order": "null"})
         if ws_res and ws_res.get("code") == 200 and ws_res.get("data") and ws_res["data"].get("items"):
             ws_item = next((x for x in ws_res["data"]["items"] if x.get("primaryDomain") == domain or domain in x.get("domains", [])), None)

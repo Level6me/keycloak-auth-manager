@@ -1156,5 +1156,53 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertTrue(am_body["success"])
                     self.assertEqual(am_body["oauth_port"], 4181)
 
+    def test_five_audit_hardening_fixes(self):
+        """验证 5 项全量审计隐患修复：SSL 后台绑定前兼容迁移、1Panel v2 审计路径、detail.html 免认证路径、全局安全 JSON 解析、无重复全局函数"""
+        import inspect
+        import re
+        import app as kam_app
+
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        # 1. #1 _ssl_background_worker 在调用 websites/{ws_id}/https 前必须调用 _ensure_1panel_parser_compatible_proxy_conf
+        ssl_worker_src = inspect.getsource(kam_app._ssl_background_worker)
+        self.assertIn("_ensure_1panel_parser_compatible_proxy_conf", ssl_worker_src)
+        self.assertLess(
+            ssl_worker_src.index("_ensure_1panel_parser_compatible_proxy_conf"),
+            ssl_worker_src.index("/https")
+        )
+
+        # 2. #4 _audit_1panel_site_security 必须覆盖 1Panel v2 默认路径 /opt/1panel/www/conf.d
+        audit_src = inspect.getsource(kam_app._audit_1panel_site_security)
+        self.assertIn("/opt/1panel/www/conf.d", audit_src)
+
+        # 3. #2 templates/detail.html 包含免认证路径编辑与保存逻辑且不包含私有业务硬编码
+        with open(os.path.join(base_dir, "templates", "detail.html"), "r", encoding="utf-8") as f:
+            detail_html = f.read()
+        self.assertIn("pageBypassPathsList", detail_html)
+        self.assertIn("savePageBypassPathsAjax", detail_html)
+        self.assertNotIn("ota-file", detail_html)
+
+        # 4. #3 前端 JS 与关键模板禁止残留裸 .json() 调用，统一通过 safeParseJsonResponse 解析
+        for rel_path in (
+            os.path.join("static", "js", "abit.js"),
+            os.path.join("templates", "index.html"),
+            os.path.join("templates", "detail.html"),
+            os.path.join("templates", "add.html"),
+        ):
+            with open(os.path.join(base_dir, rel_path), "r", encoding="utf-8") as f:
+                content = f.read()
+            bare_json = re.findall(r"\b\w+\.json\(\)", content)
+            self.assertEqual(bare_json, [], f"{rel_path} still has bare .json() calls: {bare_json}")
+
+        # 5. #5 templates/index.html 不再与 abit.js 重复定义全局函数
+        with open(os.path.join(base_dir, "templates", "index.html"), "r", encoding="utf-8") as f:
+            index_html = f.read()
+        for fn in ("getCsrfToken", "openAddDomainModal", "closeAddDomainModal"):
+            self.assertIsNone(
+                re.search(rf"\bfunction\s+{fn}\s*\(", index_html),
+                f"index.html should not duplicate global function {fn}"
+            )
+
 if __name__ == '__main__':
     unittest.main()

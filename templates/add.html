@@ -243,7 +243,7 @@ async function addPageLoadCloudflareZones() {
 
     try {
         const res = await fetch('/api/cloudflare/zones');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         cfZonesData = data;
 
         if (data.server_ip) {
@@ -403,7 +403,7 @@ function toggleDNSSection(val) {
 async function addPageLoad1PanelAccounts() {
     try {
         const acmeRes = await fetch('/api/acme_accounts');
-        const acmes = await acmeRes.json();
+        const acmes = await safeParseJsonResponse(acmeRes);
         const acmeSelect = document.getElementById('acme_account');
         acmeSelect.innerHTML = '';
         if (acmes.length === 0) {
@@ -419,7 +419,7 @@ async function addPageLoad1PanelAccounts() {
         }
 
         const dnsRes = await fetch('/api/dns_accounts');
-        const dnss = await dnsRes.json();
+        const dnss = await safeParseJsonResponse(dnsRes);
         const dnsSelect = document.getElementById('dns_account');
         dnsSelect.innerHTML = '';
         if (dnss.length === 0) {
@@ -460,7 +460,7 @@ function addPageStartFallbackPolling() {
         try {
             const res = await fetch(`/api/logs/poll?last_id=${lastLogId}`);
             if (res.ok) {
-                const data = await res.json();
+                const data = await safeParseJsonResponse(res);
                 if (data.logs && data.logs.length > 0) {
                     data.logs.forEach(entry => addPageAppendLogLine(entry.text));
                 }
@@ -567,7 +567,7 @@ document.getElementById('authForm').addEventListener('submit', async function(e)
             method: 'POST',
             body: formData
         });
-        const result = await response.json();
+        const result = await safeParseJsonResponse(response);
         
         if (result.success) {
             status.className = 'badge success';

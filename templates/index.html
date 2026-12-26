@@ -1774,11 +1774,7 @@ function filterDomains(query) {
     }
 }
 
-// ─── 漏洞#9 修复：CSRF token helper（Double Submit Cookie 模式）───
-function getCsrfToken() {
-    const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
-    return m ? decodeURIComponent(m[1]) : '';
-}
+// getCsrfToken 由 /static/js/abit.js 统一提供
 
 // --- Cloudflare Zones & Domain Combo Logic ---
 let cfZonesData = null;
@@ -1794,7 +1790,7 @@ async function loadCloudflareZones() {
 
     try {
         const res = await fetch('/api/cloudflare/zones');
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         cfZonesData = data;
 
         if (data.server_ip) {
@@ -1956,7 +1952,7 @@ function toggleAddDNSSection(val) {
 async function load1PanelAccounts() {
     try {
         const res = await fetch('/api/acme_accounts');
-        const acmes = await res.json();
+        const acmes = await safeParseJsonResponse(res);
         const select = document.getElementById('add_acme_account');
         select.innerHTML = '';
         if (acmes.length === 0) {
@@ -1971,7 +1967,7 @@ async function load1PanelAccounts() {
         }
 
         const dnsRes = await fetch('/api/dns_accounts');
-        const dnss = await dnsRes.json();
+        const dnss = await safeParseJsonResponse(dnsRes);
         const dnsSelect = document.getElementById('add_dns_account');
         dnsSelect.innerHTML = '';
         if (dnss.length === 0) {
@@ -1987,32 +1983,7 @@ async function load1PanelAccounts() {
     } catch (e) {}
 }
 
-function openAddDomainModal() {
-    document.querySelectorAll('.modal-overlay.active').forEach(m => m.classList.remove('active'));
-    const modal = document.getElementById('addDomainModal');
-    if (!modal) return;
-    const termWrap = document.getElementById('addTerminalWrap');
-    if (termWrap) termWrap.style.display = 'none';
-    const form = document.getElementById('authAddForm');
-    if (form) {
-        form.reset();
-        selectAddTargetType('local');
-        toggleAddSSLSection(false);
-        if (typeof renderBypassPathRows === 'function') renderBypassPathRows('addBypassPathsList', []);
-    }
-    loadCloudflareZones();
-    load1PanelAccounts();
-    modal.classList.add('active');
-}
-
-function closeAddDomainModal() {
-    const modal = document.getElementById('addDomainModal');
-    if (modal) modal.classList.remove('active');
-    stopLogStream();
-}
-
-window.openAddDomainModal = openAddDomainModal;
-window.closeAddDomainModal = closeAddDomainModal;
+// openAddDomainModal / closeAddDomainModal 由 /static/js/abit.js 统一提供
 
 document.getElementById('authAddForm').addEventListener('submit', async function(e) {
     e.preventDefault();
@@ -2084,7 +2055,7 @@ document.getElementById('authAddForm').addEventListener('submit', async function
     try {
         const res = await fetch('/api/create', { method: 'POST', body: formData });
 
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (result.success) {
             badge.className = 'badge success';
             badge.textContent = 'SUCCESS';
@@ -2150,7 +2121,7 @@ async function saveSettingsAjax() {
     try {
         const res = await fetch('/api/settings', { method: 'POST', body: formData });
 
-        const result = await res.json();
+        const result = await safeParseJsonResponse(res);
         if (result.success) {
             ['set_console_password', 'set_keycloak_password', 'set_onepanel_api_key', 'set_cloudflare_api_token'].forEach(id => {
                 const el = document.getElementById(id);
