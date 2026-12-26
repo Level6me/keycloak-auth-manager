@@ -753,6 +753,7 @@ def check_domain_ssl_enabled(domain):
     
     # 1. 检查 conf.d/ 下的站点主配置文件中是否配置并启用了 SSL
     conf_paths = [
+        f"/opt/1panel/www/conf.d/{domain}.conf",
         f"/opt/1panel/apps/openresty/openresty/conf/conf.d/{domain}.conf",
         f"/opt/1panel/conf/conf.d/{domain}.conf",
         f"/etc/nginx/conf.d/{domain}.conf"
@@ -2315,6 +2316,50 @@ def _lua_escape_username_entry(u):
     escaped = s.replace("\\", "\\\\").replace('"', '\\"')
     return f'["{escaped}"] = true'
 
+def _get_site_lua_paths(domain, proxy_conf):
+    """计算站点外部 Lua 脚本目录：宿主机写入路径与 OpenResty 容器内引用路径。
+    使用 *_by_lua_file 替代内联 *_by_lua_block，避免 1Panel v2 Go 版 Nginx 解析器在开启/修改 HTTPS 时因不识别 Lua 块语法而 panic 500 或锁死 1panel-agent。
+    """
+    norm_conf = os.path.normpath(proxy_conf)
+    proxy_dir = os.path.dirname(norm_conf)
+    if os.path.basename(proxy_dir) == "proxy":
+        site_host_dir = os.path.dirname(proxy_dir)
+    else:
+        site_host_dir = proxy_dir
+    lua_host_dir = os.path.join(site_host_dir, "lua")
+
+    clean_domain = (domain or "").strip().lower()
+    if (
+        norm_conf.startswith("/opt/1panel/www/sites/")
+        or norm_conf.startswith("/opt/1panel/apps/openresty/openresty/www/sites/")
+        or norm_conf.startswith("/www/sites/")
+    ):
+        lua_container_dir = f"/www/sites/{clean_domain}/lua"
+    else:
+        lua_container_dir = lua_host_dir
+    return lua_host_dir, lua_container_dir
+
+def _atomic_write_text_file(file_path, content, mode=0o644):
+    directory = os.path.dirname(file_path)
+    os.makedirs(directory, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=directory,
+                                         prefix='.kam-tmp-', delete=False) as f:
+            temp_path = f.name
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, file_path)
+        temp_path = None
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
 def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabled, proxy_enabled, reload_nginx=True, users_data=None, admin_role_users=None):
     proxy_conf = get_proxy_conf_path(domain)
     if not proxy_conf:
@@ -2340,7 +2385,11 @@ def update_nginx_config(domain, oauth_port, target_host, target_port, auth_enabl
     else:
         sso_port = oauth_port or GLOBAL_SSO_PORT  # 4180 混合代理池
         client_for_logout = GLOBAL_SSO_CLIENT_ID
-        
+
+    lua_host_dir, lua_container_dir = _get_site_lua_paths(domain, proxy_conf)
+    lua_files_to_write = {}
+    lua_files_to_remove = []
+
     if not proxy_enabled:
         # 如果反代被关闭，返回 503 状态码
         new_content = """# 反向代理已关闭
@@ -2374,11 +2423,12 @@ location ^~ / {
             return None
         admin_user, admin_pass, kc_public_url = get_keycloak_admin_credentials()
 
-        # 拼入 Lua 字符串的 URL 与 client_id 做字符白名单，防止引号/换行写坏 Nginx 配置
+        # 拼入 Lua 字符串的 URL、client_id 与目标地址做字符白名单，防止引号/换行写坏脚本
         safe_kc_url = re.sub(r'[^A-Za-z0-9:/.\-_?=&]', '', str(kc_public_url or ""))
         safe_client_logout = re.sub(r'[^A-Za-z0-9_\-.]', '', str(client_for_logout or ""))
+        safe_target_upstream = re.sub(r'[^A-Za-z0-9.:\[\]\-_]', '', str(target_upstream or ""))
 
-        access_check_lua = ""
+        access_check_directive = ""
         if not is_all_allowed:
             # 无损转义 Lua 键名，支持含 + / . / @ 的合法账号，杜绝引号/换行语法逃逸
             clean_lua_entries = []
@@ -2387,62 +2437,165 @@ location ^~ / {
                 if entry:
                     clean_lua_entries.append(entry)
             lua_entries = ", ".join(clean_lua_entries)
-            access_check_lua = f"""
-    # 细粒度用户站点访问权限校验 (Access Control)
-    access_by_lua_block {{
-        local function html_esc(s)
-            s = tostring(s or "")
-            s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"):gsub("'", "&#39;")
-            return s
-        end
-        local u = ngx.var.preferred_username or ""
-        if u == "" then
-            u = ngx.var.upstream_http_x_auth_request_preferred_username or ""
-        end
-        if u == "" then
-            u = ngx.var.email or ""
-        end
-        if u == "" then
-            u = ngx.var.upstream_http_x_auth_request_email or ""
-        end
-        if u == "" then
-            u = ngx.var.user or ""
-        end
-        if u == "" then
-            u = ngx.var.upstream_http_x_auth_request_user or ""
-        end
-        u = string.lower(tostring(u or ""):match("^%s*(.-)%s*$") or "")
-        local allowed = {{ {lua_entries} }}
-        if not allowed["*"] and (u == "" or not allowed[u]) then
-            ngx.status = 403
-            ngx.header.content_type = "text/html; charset=utf-8"
-            local host = ngx.var.host or ""
-            local proto = ngx.var.real_proto or ngx.var.scheme or "https"
-            local post_redir = proto .. "://" .. host .. "/"
-            local kc_logout_target = "{safe_kc_url}/realms/master/protocol/openid-connect/logout?client_id={safe_client_logout}&post_logout_redirect_uri=" .. ngx.escape_uri(post_redir)
-            local sign_out_url = "/oauth2/sign_out?rd=" .. ngx.escape_uri(kc_logout_target)
-            ngx.say([[<!DOCTYPE html>
+            lua_files_to_write["access_control.lua"] = f"""local function html_esc(s)
+    s = tostring(s or "")
+    s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"):gsub("'", "&#39;")
+    return s
+end
+local u = ngx.var.preferred_username or ""
+if u == "" then
+    u = ngx.var.upstream_http_x_auth_request_preferred_username or ""
+end
+if u == "" then
+    u = ngx.var.email or ""
+end
+if u == "" then
+    u = ngx.var.upstream_http_x_auth_request_email or ""
+end
+if u == "" then
+    u = ngx.var.user or ""
+end
+if u == "" then
+    u = ngx.var.upstream_http_x_auth_request_user or ""
+end
+u = string.lower(tostring(u or ""):match("^%s*(.-)%s*$") or "")
+local allowed = {{ {lua_entries} }}
+if not allowed["*"] and (u == "" or not allowed[u]) then
+    ngx.status = 403
+    ngx.header.content_type = "text/html; charset=utf-8"
+    local host = ngx.var.host or ""
+    local proto = ngx.var.real_proto or ngx.var.scheme or "https"
+    local post_redir = proto .. "://" .. host .. "/"
+    local kc_logout_target = "{safe_kc_url}/realms/master/protocol/openid-connect/logout?client_id={safe_client_logout}&post_logout_redirect_uri=" .. ngx.escape_uri(post_redir)
+    local sign_out_url = "/oauth2/sign_out?rd=" .. ngx.escape_uri(kc_logout_target)
+    ngx.say([[<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>403 访问受限</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif}}.card{{background:#1e293b;padding:36px 32px;border-radius:20px;box-shadow:0 20px 40px rgba(0,0,0,0.5);text-align:center;max-width:440px;border:1px solid rgba(255,255,255,0.08)}}.icon{{font-size:48px;margin-bottom:16px}}h1{{font-size:22px;margin:0 0 10px;font-weight:700;color:#f43f5e}}p{{color:#94a3b8;font-size:14px;line-height:1.6;margin:0 0 24px}}.badge{{display:inline-block;padding:4px 10px;background:rgba(244,63,94,0.15);color:#fb7185;border-radius:6px;font-family:monospace;font-size:13px;margin-bottom:16px}}.btn{{display:inline-block;padding:10px 22px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:10px;font-size:14px;font-weight:600;transition:all .2s;cursor:pointer}}.btn:hover{{background:#2563eb;transform:translateY(-1px)}}</style></head>
 <body><div class="card"><div class="icon">🚫</div><div class="badge">账号: ]] .. (u ~= "" and html_esc(u) or "未识别") .. [[</div><h1>403 访问受限</h1><p>您已通过身份认证，但未获得访问当前站点 <strong>]] .. html_esc(host) .. [[</strong> 的权限。<br>如需开通，请联系管理员分配站点访问权限。</p><a href="]] .. sign_out_url .. [[" class="btn" onclick="this.innerHTML='⏳ 正在注销并跳转登录...'; this.style.pointerEvents='none';">🔄 切换账号登录</a></div></body></html>]])
-            ngx.exit(403)
-        end
-    }}
+    ngx.exit(403)
+end
+"""
+            access_check_directive = f"""
+    # 细粒度用户站点访问权限校验 (Access Control)
+    access_by_lua_file {lua_container_dir}/access_control.lua;
+"""
+        else:
+            lua_files_to_remove.append("access_control.lua")
+
+        lua_files_to_write["real_proto.lua"] = """local xfp = ngx.var.http_x_forwarded_proto or ""
+local first = xfp:match("^%s*([^,%s]+)")
+if first and string.lower(first) == "https" then
+    return "https"
+end
+return ngx.var.scheme or "http"
 """
 
-        proto_detect_lua = """    set_by_lua_block $real_proto {
-        local xfp = ngx.var.http_x_forwarded_proto or ""
-        local first = xfp:match("^%s*([^,%s]+)")
-        if first and string.lower(first) == "https" then
-            return "https"
+        lua_files_to_write["oauth2_cookie_secure.lua"] = """if ngx.var.real_proto == "https" then
+    local sc = ngx.header["Set-Cookie"]
+    if sc then
+        local list = type(sc) == "table" and sc or { sc }
+        for i, c in ipairs(list) do
+            if type(c) == "string" and not c:lower():find(";%s*secure") then
+                list[i] = c .. "; Secure"
+            end
         end
-        return ngx.var.scheme or "http"
-    }"""
+        ngx.header["Set-Cookie"] = list
+    end
+end
+"""
 
-        # 完整全局 SSO 认证反代（兼容 Cloudflare/多级反代真实协议识别 + auth_request 多片刷新 Cookie 完整回传 + 子资源防 CSRF 挤占 + 用户站点访问权限校验）
+        lua_files_to_write["oauth2_auth_cookie_encode.lua"] = """local sc = ngx.header["Set-Cookie"]
+if sc then
+    local list = type(sc) == "table" and sc or { sc }
+    local encoded = {}
+    for _, c in ipairs(list) do
+        if type(c) == "string" and c ~= "" then
+            encoded[#encoded + 1] = ngx.encode_base64(c, true)
+        end
+    end
+    if #encoded > 0 then
+        ngx.header["X-Auth-Set-Cookies"] = table.concat(encoded, ",")
+    end
+end
+"""
+
+        lua_files_to_write["login_redirect.lua"] = """local uri = ngx.var.uri or "/"
+local lower_uri = string.lower(uri)
+local fetch_dest = string.lower(ngx.var.http_sec_fetch_dest or "")
+local xhr = string.lower(ngx.var.http_x_requested_with or "")
+local is_subresource = (
+    lower_uri == "/favicon.ico" or
+    lower_uri == "/robots.txt" or
+    lower_uri:match("^/apple%-touch%-icon") ~= nil or
+    fetch_dest == "image" or
+    fetch_dest == "style" or
+    fetch_dest == "script" or
+    fetch_dest == "font" or
+    xhr == "xmlhttprequest"
+)
+if is_subresource then
+    ngx.status = 401
+    ngx.header.cache_control = "no-store"
+    return ngx.exit(401)
+end
+local proto = ngx.var.real_proto or ngx.var.scheme or "https"
+local host = ngx.var.host or ""
+local args = ngx.var.args
+local rd = uri .. (args and args ~= "" and ("?" .. args) or "")
+return ngx.redirect(proto .. "://" .. host .. "/oauth2/sign_in?rd=" .. ngx.escape_uri(rd), 302)
+"""
+
+        lua_files_to_write["auth_error.lua"] = """local function html_esc(s)
+    s = tostring(s or "")
+    s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"):gsub("'", "&#39;")
+    return s
+end
+ngx.status = 503
+ngx.header.content_type = "text/html; charset=utf-8"
+ngx.say([[<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>503 服务暂不可用</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif}.card{background:#1e293b;padding:36px 32px;border-radius:20px;box-shadow:0 20px 40px rgba(0,0,0,0.5);text-align:center;max-width:440px;border:1px solid rgba(255,255,255,0.08)}.icon{font-size:48px;margin-bottom:16px}h1{font-size:22px;margin:0 0 10px;font-weight:700;color:#f59e0b}p{color:#94a3b8;font-size:14px;line-height:1.6;margin:0 0 24px}.badge{display:inline-block;padding:4px 10px;background:rgba(245,158,11,0.15);color:#fbbf24;border-radius:6px;font-family:monospace;font-size:13px;margin-bottom:16px}.btn{display:inline-block;padding:10px 22px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:10px;font-size:14px;font-weight:600;transition:all .2s;cursor:pointer}.btn:hover{background:#2563eb;transform:translateY(-1px)}</style></head>
+<body><div class="card"><div class="icon">⚠️</div><div class="badge">目标: ]] .. html_esc(ngx.var.host or "") .. [[ (]] .. html_esc(\"""" + safe_target_upstream + """\") .. [[)</div><h1>后端服务未就绪 (503)</h1><p>身份认证已成功通过，但当前站点的目标后端服务未能正常响应连接。<br>请确认后端业务容器或服务已正常运行并监听指定端口。</p><a href="javascript:location.reload()" class="btn">🔄 重试连接</a></div></body></html>]])
+ngx.exit(503)
+"""
+
+        lua_files_to_write["main_cookie_merge.lua"] = """local cookies_to_add = {}
+local b64_all = ngx.var.auth_cookies_b64 or ""
+if b64_all ~= "" then
+    for part in b64_all:gmatch("[^,]+") do
+        local decoded = ngx.decode_base64(part)
+        if decoded and decoded ~= "" then
+            cookies_to_add[#cookies_to_add + 1] = decoded
+        end
+    end
+elseif (ngx.var.auth_cookie or "") ~= "" then
+    cookies_to_add[1] = ngx.var.auth_cookie
+end
+if #cookies_to_add > 0 then
+    local existing = ngx.header["Set-Cookie"]
+    local merged = {}
+    if type(existing) == "table" then
+        for _, v in ipairs(existing) do merged[#merged + 1] = v end
+    elseif type(existing) == "string" and existing ~= "" then
+        merged[1] = existing
+    end
+    local is_https = (ngx.var.real_proto == "https")
+    for _, c in ipairs(cookies_to_add) do
+        if is_https and not c:lower():find(";%s*secure") then
+            c = c .. "; Secure"
+        end
+        merged[#merged + 1] = c
+    end
+    ngx.header["Set-Cookie"] = merged
+end
+"""
+
+        proto_detect_directive = f"    set_by_lua_file $real_proto {lua_container_dir}/real_proto.lua;"
+
+        # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令，100% 兼容 1Panel Go Nginx Parser）
         new_content = """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
 location ^~ /oauth2/ {
-""" + proto_detect_lua + """
+""" + proto_detect_directive + """
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -2452,21 +2605,8 @@ location ^~ /oauth2/ {
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Uri $request_uri;
     proxy_set_header X-Auth-Request-Redirect $request_uri;
-    header_filter_by_lua_block {
-        if ngx.var.real_proto == "https" then
-            local sc = ngx.header["Set-Cookie"]
-            if sc then
-                local list = type(sc) == "table" and sc or { sc }
-                for i, c in ipairs(list) do
-                    if type(c) == "string" and not c:lower():find(";%s*secure") then
-                        list[i] = c .. "; Secure"
-                    end
-                end
-                ngx.header["Set-Cookie"] = list
-            end
-        end
-    }
-    
+    header_filter_by_lua_file """ + lua_container_dir + """/oauth2_cookie_secure.lua;
+
     # 增加缓冲区大小，解决 oauth2 callback header 太大问题
     proxy_buffer_size 128k;
     proxy_buffers 4 256k;
@@ -2475,7 +2615,7 @@ location ^~ /oauth2/ {
 
 location = /oauth2/auth {
     internal;
-""" + proto_detect_lua + """
+""" + proto_detect_directive + """
     error_page 500 502 503 504 = @auth_error;
     proxy_pass http://127.0.0.1:""" + str(sso_port) + """/oauth2/auth;
     proxy_pass_request_body off;
@@ -2487,21 +2627,7 @@ location = /oauth2/auth {
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Uri $request_uri;
     proxy_set_header X-Auth-Request-Redirect $request_uri;
-    header_filter_by_lua_block {
-        local sc = ngx.header["Set-Cookie"]
-        if sc then
-            local list = type(sc) == "table" and sc or { sc }
-            local encoded = {}
-            for _, c in ipairs(list) do
-                if type(c) == "string" and c ~= "" then
-                    encoded[#encoded + 1] = ngx.encode_base64(c, true)
-                end
-            end
-            if #encoded > 0 then
-                ngx.header["X-Auth-Set-Cookies"] = table.concat(encoded, ",")
-            end
-        end
-    }
+    header_filter_by_lua_file """ + lua_container_dir + """/oauth2_auth_cookie_encode.lua;
 
     # 子请求返回身份头与刷新 Cookie 时同样需要大缓冲区
     proxy_buffer_size 128k;
@@ -2511,56 +2637,18 @@ location = /oauth2/auth {
 
 # 漏洞#8 修复 + #03 并发子资源防 CSRF Cookie 挤占：非页面导航子请求返回 401，页面导航安全 302 跳转并保留真实外部 HTTPS 协议
 location @login {
-""" + proto_detect_lua + """
-    content_by_lua_block {
-        local uri = ngx.var.uri or "/"
-        local lower_uri = string.lower(uri)
-        local fetch_dest = string.lower(ngx.var.http_sec_fetch_dest or "")
-        local xhr = string.lower(ngx.var.http_x_requested_with or "")
-        local is_subresource = (
-            lower_uri == "/favicon.ico" or
-            lower_uri == "/robots.txt" or
-            lower_uri:match("^/apple%-touch%-icon") ~= nil or
-            fetch_dest == "image" or
-            fetch_dest == "style" or
-            fetch_dest == "script" or
-            fetch_dest == "font" or
-            xhr == "xmlhttprequest"
-        )
-        if is_subresource then
-            ngx.status = 401
-            ngx.header.cache_control = "no-store"
-            return ngx.exit(401)
-        end
-        local proto = ngx.var.real_proto or ngx.var.scheme or "https"
-        local host = ngx.var.host or ""
-        local args = ngx.var.args
-        local rd = uri .. (args and args ~= "" and ("?" .. args) or "")
-        return ngx.redirect(proto .. "://" .. host .. "/oauth2/sign_in?rd=" .. ngx.escape_uri(rd), 302)
-    }
+""" + proto_detect_directive + """
+    content_by_lua_file """ + lua_container_dir + """/login_redirect.lua;
 }
 
 # 漏洞#7 修复: auth_request 子请求 5xx 或后端连接失败时返回规范的 HTML 错误卡片（彻底杜绝 Safari 误触发文件下载）
 location @auth_error {
-    content_by_lua_block {
-        local function html_esc(s)
-            s = tostring(s or "")
-            s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"):gsub("'", "&#39;")
-            return s
-        end
-        ngx.status = 503
-        ngx.header.content_type = "text/html; charset=utf-8"
-        ngx.say([[<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>503 服务暂不可用</title><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif}.card{background:#1e293b;padding:36px 32px;border-radius:20px;box-shadow:0 20px 40px rgba(0,0,0,0.5);text-align:center;max-width:440px;border:1px solid rgba(255,255,255,0.08)}.icon{font-size:48px;margin-bottom:16px}h1{font-size:22px;margin:0 0 10px;font-weight:700;color:#f59e0b}p{color:#94a3b8;font-size:14px;line-height:1.6;margin:0 0 24px}.badge{display:inline-block;padding:4px 10px;background:rgba(245,158,11,0.15);color:#fbbf24;border-radius:6px;font-family:monospace;font-size:13px;margin-bottom:16px}.btn{display:inline-block;padding:10px 22px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:10px;font-size:14px;font-weight:600;transition:all .2s;cursor:pointer}.btn:hover{background:#2563eb;transform:translateY(-1px)}</style></head>
-<body><div class="card"><div class="icon">⚠️</div><div class="badge">目标: ]] .. html_esc(ngx.var.host or "") .. [[ (]] .. html_esc("]] + target_upstream + [[") .. [[)</div><h1>后端服务未就绪 (503)</h1><p>身份认证已成功通过，但当前站点的目标后端服务未能正常响应连接。<br>请确认后端业务容器或服务已正常运行并监听指定端口。</p><a href="javascript:location.reload()" class="btn">🔄 重试连接</a></div></body></html>]])
-        ngx.exit(503)
-    }
+    content_by_lua_file """ + lua_container_dir + """/auth_error.lua;
 }
 
 # 主内容 - 需要 SSO 认证 (支持全站 Passkey 免密)
 location ^~ / {
-""" + proto_detect_lua + """
+""" + proto_detect_directive + """
     auth_request /oauth2/auth;
     error_page 401 = @login;
     add_header Cache-Control "no-cache, no-store, must-revalidate";
@@ -2587,38 +2675,8 @@ location ^~ / {
     auth_request_set $preferred_username $upstream_http_x_auth_request_preferred_username;
     auth_request_set $auth_cookie $upstream_http_set_cookie;
     auth_request_set $auth_cookies_b64 $upstream_http_x_auth_set_cookies;
-    header_filter_by_lua_block {
-        local cookies_to_add = {}
-        local b64_all = ngx.var.auth_cookies_b64 or ""
-        if b64_all ~= "" then
-            for part in b64_all:gmatch("[^,]+") do
-                local decoded = ngx.decode_base64(part)
-                if decoded and decoded ~= "" then
-                    cookies_to_add[#cookies_to_add + 1] = decoded
-                end
-            end
-        elseif (ngx.var.auth_cookie or "") ~= "" then
-            cookies_to_add[1] = ngx.var.auth_cookie
-        end
-        if #cookies_to_add > 0 then
-            local existing = ngx.header["Set-Cookie"]
-            local merged = {}
-            if type(existing) == "table" then
-                for _, v in ipairs(existing) do merged[#merged + 1] = v end
-            elseif type(existing) == "string" and existing ~= "" then
-                merged[1] = existing
-            end
-            local is_https = (ngx.var.real_proto == "https")
-            for _, c in ipairs(cookies_to_add) do
-                if is_https and not c:lower():find(";%s*secure") then
-                    c = c .. "; Secure"
-                end
-                merged[#merged + 1] = c
-            end
-            ngx.header["Set-Cookie"] = merged
-        end
-    }
-""" + access_check_lua + """
+    header_filter_by_lua_file """ + lua_container_dir + """/main_cookie_merge.lua;
+""" + access_check_directive + """
     proxy_pass http://""" + target_upstream + """;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -2645,47 +2703,59 @@ location ^~ / {
 
     with _nginx_lock:
         old_content = None
-        temp_conf = None
+        old_lua_contents = {}
         try:
             if os.path.exists(proxy_conf):
                 with open(proxy_conf, 'r', encoding='utf-8') as f:
                     old_content = f.read()
-            directory = os.path.dirname(proxy_conf)
-            with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=directory,
-                                             prefix='.auth-proxy-', delete=False) as f:
-                temp_conf = f.name
-                f.write(new_content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(temp_conf, 0o644)
-            os.replace(temp_conf, proxy_conf)
-            temp_conf = None
+
+            if lua_files_to_write:
+                os.makedirs(lua_host_dir, exist_ok=True)
+                for fname, fcontent in lua_files_to_write.items():
+                    fpath = os.path.join(lua_host_dir, fname)
+                    if os.path.exists(fpath):
+                        with open(fpath, 'r', encoding='utf-8') as rf:
+                            old_lua_contents[fpath] = rf.read()
+                    else:
+                        old_lua_contents[fpath] = None
+                    _atomic_write_text_file(fpath, fcontent, mode=0o644)
+
+            _atomic_write_text_file(proxy_conf, new_content, mode=0o644)
+
             if reload_nginx and not reload_openresty():
                 if old_content is None:
                     if os.path.exists(proxy_conf):
                         os.remove(proxy_conf)
                 else:
-                    atomic_write_json_or_text_raw = old_content
-                    with open(proxy_conf, 'w', encoding='utf-8') as f:
-                        f.write(atomic_write_json_or_text_raw)
+                    _atomic_write_text_file(proxy_conf, old_content, mode=0o644)
+                for fpath, prev_txt in old_lua_contents.items():
+                    if prev_txt is None:
+                        if os.path.exists(fpath):
+                            os.remove(fpath)
+                    else:
+                        _atomic_write_text_file(fpath, prev_txt, mode=0o644)
                 reload_openresty()
                 return None
+
+            for fname in lua_files_to_remove:
+                fpath = os.path.join(lua_host_dir, fname)
+                if os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+
             return new_content
         except Exception as e:
             log(f"写入 OpenResty 反代配置失败: {e}")
             return None
-        finally:
-            if temp_conf and os.path.exists(temp_conf):
-                try:
-                    os.unlink(temp_conf)
-                except OSError:
-                    pass
 
 def ensure_openresty_site_conf(domain):
     if not domain:
         return
     domain = domain.strip().lower()
     conf_dirs = [
+        "/opt/1panel/www/conf.d",
         "/opt/1panel/apps/openresty/openresty/conf/conf.d",
         "/opt/1panel/conf/conf.d",
         "/etc/nginx/conf.d"
@@ -2695,9 +2765,11 @@ def ensure_openresty_site_conf(domain):
             conf_file = os.path.join(cd, f"{domain}.conf")
             if not os.path.exists(conf_file):
                 # 检查该域名是否已经存在证书文件
-                ssl_cert = f"/opt/1panel/apps/openresty/openresty/www/sites/{domain}/ssl/fullchain.pem"
-                ssl_key = f"/opt/1panel/apps/openresty/openresty/www/sites/{domain}/ssl/privkey.pem"
-                has_ssl = os.path.exists(ssl_cert) and os.path.exists(ssl_key) and os.path.getsize(ssl_cert) > 0
+                ssl_pairs = [
+                    (f"/opt/1panel/www/sites/{domain}/ssl/fullchain.pem", f"/opt/1panel/www/sites/{domain}/ssl/privkey.pem"),
+                    (f"/opt/1panel/apps/openresty/openresty/www/sites/{domain}/ssl/fullchain.pem", f"/opt/1panel/apps/openresty/openresty/www/sites/{domain}/ssl/privkey.pem"),
+                ]
+                has_ssl = any(os.path.exists(c) and os.path.exists(k) and os.path.getsize(c) > 0 for c, k in ssl_pairs)
                 
                 if has_ssl:
                     main_conf = """server {
@@ -2891,8 +2963,44 @@ def create_nginx_auth(domain, oauth_port, target_host, target_port):
         _audit_1panel_site_security(domain, target_host, target_port)
     return new_conf
 
+def _ensure_1panel_parser_compatible_proxy_conf(domain):
+    """在调用 1Panel 网站 HTTPS/配置解析 API 前，自动将残留内联 *_by_lua_block 的站点升级为 *_by_lua_file，
+    防止 1Panel v2 Go Nginx 解析器因无法解析 Lua 代码块而 panic 500 甚至锁死 1panel-agent。
+    """
+    try:
+        proxy_conf = get_proxy_conf_path(domain)
+        if not proxy_conf or not os.path.exists(proxy_conf):
+            return
+        with open(proxy_conf, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        if "_by_lua_block" not in content:
+            return
+        fresh_data = load_data()
+        auth = fresh_data.get(domain) if isinstance(fresh_data, dict) else None
+        if not isinstance(auth, dict):
+            return
+        log(f"检测到站点 {domain} 存在旧版内联 Lua 块配置，先自动迁移为 1Panel 兼容的外部 Lua 脚本格式...")
+        migrated = update_nginx_config(
+            domain,
+            auth.get('oauth_port', GLOBAL_SSO_PORT),
+            auth.get('target_host', '127.0.0.1'),
+            auth.get('target_port', 80),
+            auth.get('auth_enabled', True),
+            auth.get('proxy_enabled', True),
+            reload_nginx=True
+        )
+        if migrated:
+            with _data_lock:
+                latest = load_data()
+                if domain in latest and isinstance(latest[domain], dict):
+                    latest[domain]['nginx_config'] = migrated
+                    save_data(latest)
+    except Exception as e:
+        log(f"自动迁移站点 {domain} 外部 Lua 配置时发生异常: {e}")
+
 def toggle_nginx_ssl(domain, enable, ssl_id=None):
     """控制 1Panel 网站 HTTPS 开关，支持指定已有证书 ID 进行绑定，不作强制证书搜索"""
+    _ensure_1panel_parser_compatible_proxy_conf(domain)
     ws_res = call_1panel_api("/api/v1/websites/search", "POST", {"page": 1, "pageSize": 10, "info": domain, "orderBy": "created_at", "order": "null"})
     if not (ws_res and ws_res.get("code") == 200 and ws_res.get("data") and ws_res["data"]["items"]):
         log("警告: 未在 1Panel 中找到对应的网站ID，跳过 SSL 设置")

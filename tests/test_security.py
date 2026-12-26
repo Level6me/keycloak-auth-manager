@@ -396,12 +396,16 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                  patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
                  patch.object(kam_app, "reload_openresty", return_value=True):
                 conf_txt = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
-                self.assertIn("string.lower", conf_txt)
+                self.assertNotIn("_by_lua_block", conf_txt)
+                self.assertIn("set_by_lua_file $real_proto", conf_txt)
+                self.assertIn("access_by_lua_file", conf_txt)
                 self.assertIn("location = /oauth2/auth", conf_txt)
                 self.assertIn("proxy_buffer_size 128k;", conf_txt)
                 self.assertIn("client_max_body_size 0;", conf_txt)
                 self.assertIn('proxy_set_header X-Original-URL "";', conf_txt)
                 self.assertIn('proxy_set_header X-Forwarded-Preferred-Username "";', conf_txt)
+                with open(os.path.join(tmpdir, "lua", "access_control.lua"), "r", encoding="utf-8") as lf:
+                    self.assertIn("string.lower", lf.read())
 
     def test_bypass_hardening_empty_sites_proxy_isolation_and_logout(self):
         """验证绕过防护：空 allowed_sites 拒绝访问、冲突 proxy/*.conf 隔离与回滚、停用/删号即时 logout"""
@@ -665,14 +669,21 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                  patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
                  patch.object(kam_app, "reload_openresty", return_value=True):
                 good_conf = kam_app.update_nginx_config("app.example.com", 4180, "127.0.0.1", 8080, True, True)
-                self.assertIn('["alice+ops@example.com"] = true', good_conf)
+                self.assertNotIn("_by_lua_block", good_conf)
                 self.assertIn("auth_request_set $auth_cookie $upstream_http_set_cookie;", good_conf)
                 self.assertIn("auth_request_set $auth_cookies_b64 $upstream_http_x_auth_set_cookies;", good_conf)
-                self.assertIn("X-Auth-Set-Cookies", good_conf)
-                self.assertIn("header_filter_by_lua_block", good_conf)
-                self.assertIn("is_subresource", good_conf)
-                self.assertIn("ngx.var.email", good_conf)
+                self.assertIn("header_filter_by_lua_file", good_conf)
+                self.assertIn("set_by_lua_file $real_proto", good_conf)
                 self.assertIn("$real_proto", good_conf)
+                lua_dir = os.path.join(tmpdir, "lua")
+                with open(os.path.join(lua_dir, "access_control.lua"), "r", encoding="utf-8") as lf:
+                    acl_lua = lf.read()
+                    self.assertIn('["alice+ops@example.com"] = true', acl_lua)
+                    self.assertIn("ngx.var.email", acl_lua)
+                with open(os.path.join(lua_dir, "oauth2_auth_cookie_encode.lua"), "r", encoding="utf-8") as lf:
+                    self.assertIn("X-Auth-Set-Cookies", lf.read())
+                with open(os.path.join(lua_dir, "login_redirect.lua"), "r", encoding="utf-8") as lf:
+                    self.assertIn("is_subresource", lf.read())
 
         # 4. 验证 api_users_update_sites 传空或 __none__ 时撤销全部站点权限，且响应头为 application/json
         saved_user_payloads = []
@@ -914,6 +925,35 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 self.assertNotIn("Connection", res_logs.headers)
             finally:
                 res_logs.close()
+
+            # 5. 验证 toggle_nginx_ssl 遇到旧版 _by_lua_block 配置时自动迁移为 *_by_lua_file，避免 1Panel parser panic
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmpdir:
+                site_dir = os.path.join(tmpdir, "build.example.com")
+                proxy_dir = os.path.join(site_dir, "proxy")
+                os.makedirs(proxy_dir, exist_ok=True)
+                legacy_conf = os.path.join(proxy_dir, "root.conf")
+                with open(legacy_conf, "w", encoding="utf-8") as f:
+                    f.write("location / {\n    set_by_lua_block $real_proto {\n        return 'https'\n    }\n}\n")
+
+                def fake_1panel(ep, method="POST", payload=None):
+                    if ep == "/api/v1/websites/search":
+                        return {"code": 200, "data": {"items": [{"id": 19, "primaryDomain": "build.example.com"}]}}
+                    if ep == "/api/v1/websites/19/https":
+                        with open(legacy_conf, "r", encoding="utf-8") as rf:
+                            self.assertNotIn("_by_lua_block", rf.read())
+                        return {"code": 200, "data": {}}
+                    return {"code": 200, "data": {"items": []}}
+
+                with patch.object(kam_app, "get_proxy_conf_path", return_value=legacy_conf), \
+                     patch.object(kam_app, "load_data", return_value={"build.example.com": {"oauth_port": 4181, "target_host": "127.0.0.1", "target_port": 8080, "auth_enabled": True, "proxy_enabled": True}}), \
+                     patch.object(kam_app, "save_data"), \
+                     patch.object(kam_app, "get_allowed_users_for_domain", return_value=(True, ["*"])), \
+                     patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://auth.example.com")), \
+                     patch.object(kam_app, "reload_openresty", return_value=True), \
+                     patch.object(kam_app, "call_1panel_api", side_effect=fake_1panel):
+                    self.assertTrue(kam_app.toggle_nginx_ssl("build.example.com", True, ssl_id=21))
+                    self.assertTrue(os.path.exists(os.path.join(site_dir, "lua", "real_proto.lua")))
 
 if __name__ == '__main__':
     unittest.main()
