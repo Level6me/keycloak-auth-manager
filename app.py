@@ -3833,16 +3833,38 @@ def do_apply_ssl(domain, acme_id, dns_id=None):
     th.start()
     return True, task_id
 
+def _extract_primary_apple_app(cfg):
+    """从配置中提取默认的 Apple Team ID 与 Bundle ID（兼容旧版仅存 apple_webcredentials_apps 的配置）"""
+    if not isinstance(cfg, dict):
+        return "", ""
+    team_id = str(cfg.get("apple_team_id") or "").strip().upper()
+    bundle_id = str(cfg.get("apple_bundle_id") or "").strip()
+    if team_id and bundle_id:
+        return team_id, bundle_id
+    apps = cfg.get("apple_webcredentials_apps") or []
+    if isinstance(apps, list):
+        for item in apps:
+            s = str(item or "").strip()
+            if _APPLE_APP_ID_RE.fullmatch(s):
+                parts = s.split(".", 1)
+                return parts[0].upper(), parts[1]
+    return team_id, bundle_id
+
+
 def _save_settings_from_dict(form_dict):
     """统一保存系统设置配置的底层函数，消除 /settings 与 /api/settings 重复逻辑（修复A1）"""
     kc_changed = False
     session_ttl_changed = False
+    apple_changed = False
     with _data_lock:
         cfg = _read_json_file_safe(CONFIG_FILE, strict=True)
 
         old_kc_url = cfg.get("keycloak_url", "")
         old_kc_admin = cfg.get("keycloak_admin", "")
         old_ttl_days = int(cfg.get("session_ttl_days", 30))
+        old_apple_apps = list(cfg.get("apple_webcredentials_apps") or []) if isinstance(cfg.get("apple_webcredentials_apps"), list) else []
+        old_team_id, old_bundle_id = _extract_primary_apple_app(cfg)
+        old_primary_app = f"{old_team_id}.{old_bundle_id}" if (old_team_id and old_bundle_id) else ""
 
         if form_dict.get('web_port'):
             cfg['web_port'] = int(form_dict['web_port'])
@@ -3876,6 +3898,33 @@ def _save_settings_from_dict(form_dict):
         if form_dict.get('console_username'):
             cfg['console_username'] = form_dict['console_username'].strip()
 
+        # Apple 原生 Passkey 全局配置（Team ID + Bundle ID -> apple_webcredentials_apps）
+        if ('apple_team_id' in form_dict) or ('apple_bundle_id' in form_dict):
+            raw_team = str(form_dict.get('apple_team_id', '') or '').strip().upper()
+            raw_bundle = str(form_dict.get('apple_bundle_id', '') or '').strip()
+            if bool(raw_team) != bool(raw_bundle):
+                raise ValueError("Apple Team ID 与 Bundle ID 需同时填写，或同时留空以清空")
+            extra_apps = [
+                str(a).strip() for a in old_apple_apps
+                if _APPLE_APP_ID_RE.fullmatch(str(a or '').strip()) and str(a).strip() != old_primary_app
+            ]
+            if raw_team and raw_bundle:
+                if not re.fullmatch(r"^[A-Z0-9]{10}$", raw_team):
+                    raise ValueError("Apple Team ID 格式无效，应为 10 位大写字母或数字（例如 A1B2C3D4E5）")
+                combined_app_id = f"{raw_team}.{raw_bundle}"
+                if not _APPLE_APP_ID_RE.fullmatch(combined_app_id):
+                    raise ValueError("Apple Bundle ID 格式无效（例如 com.example.app）")
+                cfg['apple_team_id'] = raw_team
+                cfg['apple_bundle_id'] = raw_bundle
+                new_apps = [combined_app_id] + [a for a in extra_apps if a != combined_app_id]
+            else:
+                cfg['apple_team_id'] = ""
+                cfg['apple_bundle_id'] = ""
+                new_apps = extra_apps
+            cfg['apple_webcredentials_apps'] = new_apps
+            if new_apps != old_apple_apps or raw_team != old_team_id or raw_bundle != old_bundle_id:
+                apple_changed = True
+
         # 加密敏感凭据
         if form_dict.get('console_password'):
             enc_pwd = encrypt_val(form_dict['console_password'].strip())
@@ -3907,6 +3956,12 @@ def _save_settings_from_dict(form_dict):
             with _KC_TOKEN_LOCK:
                 _KC_TOKEN_CACHE["token"] = None
                 _KC_TOKEN_CACHE["expires_at"] = 0
+
+    if apple_changed:
+        try:
+            sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
+        except Exception as ex:
+            log(f"系统设置变更后同步 Apple AASA 配置提示: {ex}")
 
     if (kc_changed or session_ttl_changed) and not _in_test_env():
         def _sync_after_settings_change():
@@ -3940,7 +3995,13 @@ def settings():
                 cfg = json.load(f)
         except Exception:
             pass
-    return render_template('settings.html', config=cfg)
+    apple_team_id, apple_bundle_id = _extract_primary_apple_app(cfg)
+    return render_template(
+        'settings.html',
+        config=cfg,
+        apple_team_id=apple_team_id,
+        apple_bundle_id=apple_bundle_id,
+    )
 
 @app.route('/api/settings', methods=['POST'])
 def api_settings():
@@ -7008,11 +7069,17 @@ def sync_all_apple_aasa_configs(reload_nginx=True):
 
     synced = []
     external = []
-    for d, apps_list in sorted(domain_apps.items()):
+    # 确保即使全局配置被清空，kc_host / rp_id 上的旧 aasa.conf 也能被正确清理
+    target_domains = set(domain_apps.keys())
+    for d in filter(None, {kc_host, rp_id}):
+        if is_valid_domain(d):
+            target_domains.add(d)
+    for d in sorted(target_domains):
+        apps_list = domain_apps.get(d, [])
         ok, _ = sync_apple_aasa_config(apps=apps_list, reload_nginx=False, target_domain=d)
         if ok:
             synced.append(d)
-        else:
+        elif apps_list:
             external.append(d)
 
     if synced and reload_nginx:

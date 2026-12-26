@@ -335,6 +335,74 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             kam_app.stop_oauth2_container(kam_app.GLOBAL_PASSKEY_SSO_CONTAINER)
             mock_cmd.assert_not_called()
 
+    def test_settings_apple_team_and_bundle_id(self):
+        """验证 /settings 页面 Apple Team ID 与 Bundle ID 的回显、校验、持久化与 AASA 自动同步/清理"""
+        import tempfile
+        import app as kam_app
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = os.path.join(tmpdir, "config.json")
+            proxy_dir = os.path.join(tmpdir, "sites", "sso.example.com", "proxy")
+            os.makedirs(proxy_dir, exist_ok=True)
+            root_conf = os.path.join(proxy_dir, "root.conf")
+            aasa_conf = os.path.join(proxy_dir, "aasa.conf")
+
+            # 1. 兼容旧版仅存 apple_webcredentials_apps 的配置，GET /settings 自动拆分回显
+            with open(tmp_cfg, "w", encoding="utf-8") as f:
+                json.dump({"apple_webcredentials_apps": ["A1B2C3D4E5.com.example.old"]}, f)
+
+            orig_cfg = kam_app.CONFIG_FILE
+            try:
+                kam_app.CONFIG_FILE = tmp_cfg
+                client = kam_app.app.test_client()
+                with client.session_transaction() as sess:
+                    sess["logged_in"] = True
+                    sess["user"] = "admin"
+                    sess["csrf_token"] = "tok-apple"
+
+                resp_get = client.get("/settings")
+                self.assertEqual(resp_get.status_code, 200)
+                body = resp_get.get_data(as_text=True)
+                self.assertIn('value="A1B2C3D4E5"', body)
+                self.assertIn('value="com.example.old"', body)
+
+                # 2. 保存新的 Team ID（小写自动转大写）与 Bundle ID，触发 AASA 写入
+                with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pw", "https://sso.example.com")), \
+                     patch.object(kam_app, "_get_effective_webauthn_rp_id", return_value="sso.example.com"), \
+                     patch.object(kam_app, "get_proxy_conf_path", return_value=root_conf), \
+                     patch.object(kam_app, "load_data", return_value={}), \
+                     patch.object(kam_app, "load_oidc_clients", return_value={}):
+                    kam_app._save_settings_from_dict({
+                        "apple_team_id": "ab12cd34ef",
+                        "apple_bundle_id": "com.example.newapp",
+                    })
+                    with open(tmp_cfg, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    self.assertEqual(saved["apple_team_id"], "AB12CD34EF")
+                    self.assertEqual(saved["apple_bundle_id"], "com.example.newapp")
+                    self.assertEqual(saved["apple_webcredentials_apps"], ["AB12CD34EF.com.example.newapp"])
+                    self.assertTrue(os.path.exists(aasa_conf))
+                    with open(aasa_conf, "r", encoding="utf-8") as af:
+                        self.assertIn("AB12CD34EF.com.example.newapp", af.read())
+
+                    # 3. 非法输入拦截：只填一项或 Team ID 长度不对
+                    with self.assertRaises(ValueError):
+                        kam_app._save_settings_from_dict({"apple_team_id": "AB12CD34EF", "apple_bundle_id": ""})
+                    with self.assertRaises(ValueError):
+                        kam_app._save_settings_from_dict({"apple_team_id": "SHORT", "apple_bundle_id": "com.example.newapp"})
+
+                    # 4. 同时留空保存：清空全局配置并清理旧 aasa.conf
+                    kam_app._save_settings_from_dict({"apple_team_id": "", "apple_bundle_id": ""})
+                    with open(tmp_cfg, "r", encoding="utf-8") as f:
+                        cleared = json.load(f)
+                    self.assertEqual(cleared["apple_team_id"], "")
+                    self.assertEqual(cleared["apple_bundle_id"], "")
+                    self.assertEqual(cleared["apple_webcredentials_apps"], [])
+                    self.assertFalse(os.path.exists(aasa_conf))
+            finally:
+                kam_app.CONFIG_FILE = orig_cfg
+
     def test_403_root_causes_prevention(self):
         """验证认证后 403 根因修复：admin角色放行、大小写不敏感、API失败不覆写配置、新建用户触发同步、api_list脱敏"""
         import tempfile
