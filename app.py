@@ -5224,8 +5224,7 @@ def api_update_domain_auth_methods(domain):
 
         oauth_port, client_id, container_name = get_domain_sso_profile({
             'allow_passkey': allow_passkey,
-            'allow_password': allow_password,
-            'bypass_paths': bypass_paths
+            'allow_password': allow_password
         })
 
         auth['oauth_port'] = oauth_port

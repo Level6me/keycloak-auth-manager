@@ -1139,5 +1139,22 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertTrue(ok2, err2)
                     self.assertEqual(len(captured_envs), 1)
 
+                # 4. 验证 /api/domain/<domain>/auth_methods 正常切换纯 Passkey / 混合认证且不触发 NameError
+                tmp_data = os.path.join(tmpdir, "data.json")
+                with open(tmp_data, "w", encoding="utf-8") as df:
+                    json.dump({"ble.example.com": {"target_host": "127.0.0.1", "target_port": 8080, "oauth_port": 4180, "auth_enabled": True, "proxy_enabled": True, "allow_passkey": True, "allow_password": True}}, df)
+                with patch.object(kam_app, "DATA_FILE", tmp_data), \
+                     patch.object(kam_app, "sync_site_policy_to_keycloak_theme"), \
+                     patch.object(kam_app, "ensure_global_sso_container", return_value=(True, "")), \
+                     patch.object(kam_app, "update_nginx_config", return_value="location ^~ /oauth2/ { proxy_pass http://127.0.0.1:4181; }"):
+                    r_am = client.post(
+                        "/api/domain/ble.example.com/auth_methods",
+                        data={"allow_passkey": "true", "allow_password": "false", "_csrf_token": "tok"}
+                    )
+                    self.assertEqual(r_am.status_code, 200)
+                    am_body = json.loads(r_am.get_data(as_text=True))
+                    self.assertTrue(am_body["success"])
+                    self.assertEqual(am_body["oauth_port"], 4181)
+
 if __name__ == '__main__':
     unittest.main()

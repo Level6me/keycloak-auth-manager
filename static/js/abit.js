@@ -756,15 +756,22 @@ async function handleAuthMethodsToggle() {
             method: 'POST',
             body: formData
         });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data = null;
+        try {
+            data = JSON.parse(rawText);
+        } catch (_parseErr) {
+            throw new Error(`HTTP ${res.status}`);
+        }
         if (passkeyToggle) passkeyToggle.disabled = false;
         if (passwordToggle) passwordToggle.disabled = false;
 
         if (data.success) {
             const isPurePk = (allowPasskey && !allowPassword);
-            const newPort = data.oauth_port || (isPurePk ? 4181 : 4180);
-            const newClientId = isPurePk ? 'global-sso-passkey' : 'global-sso';
-            const newContainer = isPurePk ? 'oauth2-proxy-passkey-sso' : 'oauth2-proxy-sso';
+            const isPurePw = (!allowPasskey && allowPassword);
+            const newPort = data.oauth_port || (isPurePk ? 4181 : (isPurePw ? 4182 : 4180));
+            const newClientId = isPurePk ? 'global-sso-passkey' : (isPurePw ? 'global-sso-password' : 'global-sso');
+            const newContainer = isPurePk ? 'oauth2-proxy-passkey-sso' : (isPurePw ? 'oauth2-proxy-password-sso' : 'oauth2-proxy-sso');
             if (cachedDomainsData && cachedDomainsData[domain]) {
                 cachedDomainsData[domain].allow_passkey = allowPasskey;
                 cachedDomainsData[domain].allow_password = allowPassword;
