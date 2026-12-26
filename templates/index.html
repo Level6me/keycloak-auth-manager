@@ -681,25 +681,12 @@
             </div>
             <div class="form-group">
                 <label class="form-label">认证登录策略 (Browser Flow)</label>
-                <select id="oidc_auth_method" class="select-custom" onchange="toggleApplePasskeyFields('add')">
+                <select id="oidc_auth_method" class="select-custom">
                     <option value="hybrid">混合认证模式 (支持 Passkey 与密码)</option>
                     <option value="passkey_only">仅 Passkey (WebAuthn) 认证</option>
                     <option value="password_only">仅密码认证</option>
-                    <option value="apple_passkey">🍎 Apple 原生 Passkey 认证 (iOS / macOS)</option>
                 </select>
-                <div class="form-hint">指定该应用在 Keycloak 认证时呈现的登录流程；选 Apple 原生 Passkey 自动启用 Public PKCE 并托管 AASA</div>
-            </div>
-            <div id="oidc_apple_passkey_box" style="display: none; padding: 12px; border-radius: 10px; background: var(--card-sec); border: 1px solid var(--border-subtle); margin-bottom: 14px;">
-                <div class="form-group" style="margin-bottom: 10px;">
-                    <label class="form-label">Apple App ID (TeamID.BundleID)</label>
-                    <input type="text" id="oidc_apple_app_id" class="input-box" placeholder="例如: ABCD123456.com.example.app" style="font-family: monospace;">
-                    <div class="form-hint">用于生成 <code>/.well-known/apple-app-site-association</code> 声明信任该 iOS/macOS 应用</div>
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Passkey / AASA 关联域名（服务域名变更时直接在此新增或修改）</label>
-                    <textarea id="oidc_aasa_domains" class="input-box" rows="2" placeholder="每行一个域名，例如:&#10;auth.example.com" style="font-family: monospace; font-size: 12px; line-height: 1.5;"></textarea>
-                    <div class="form-hint">默认填入当前 Keycloak Passkey rpId 域名；保存后自动在对应域名托管 Apple AASA</div>
-                </div>
+                <div class="form-hint">指定该应用在 Keycloak 认证时呈现的登录流程与主题</div>
             </div>
             <div class="form-group">
                 <label class="form-label">合法回调地址 (Valid Redirect URIs)</label>
@@ -745,23 +732,11 @@
             </div>
             <div class="form-group">
                 <label class="form-label">认证登录策略 (Browser Flow)</label>
-                <select id="edit_oidc_auth_method" class="select-custom" onchange="toggleApplePasskeyFields('edit')">
+                <select id="edit_oidc_auth_method" class="select-custom">
                     <option value="hybrid">混合认证模式 (支持 Passkey 与密码)</option>
                     <option value="passkey_only">仅 Passkey (WebAuthn) 认证</option>
                     <option value="password_only">仅密码认证</option>
-                    <option value="apple_passkey">🍎 Apple 原生 Passkey 认证 (iOS / macOS)</option>
                 </select>
-            </div>
-            <div id="edit_oidc_apple_passkey_box" style="display: none; padding: 12px; border-radius: 10px; background: var(--card-sec); border: 1px solid var(--border-subtle); margin-bottom: 14px;">
-                <div class="form-group" style="margin-bottom: 10px;">
-                    <label class="form-label">Apple App ID (TeamID.BundleID)</label>
-                    <input type="text" id="edit_oidc_apple_app_id" class="input-box" placeholder="例如: ABCD123456.com.example.app" style="font-family: monospace;">
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                    <label class="form-label">Passkey / AASA 关联域名（服务域名变更时直接在此新增或修改）</label>
-                    <textarea id="edit_oidc_aasa_domains" class="input-box" rows="2" placeholder="每行一个域名" style="font-family: monospace; font-size: 12px; line-height: 1.5;"></textarea>
-                    <div class="form-hint">支持同时维护多个关联域名，保存后自动同步各域名的 Apple AASA 配置</div>
-                </div>
             </div>
             <div class="form-group">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">

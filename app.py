@@ -6167,38 +6167,9 @@ OIDC_AUTH_FLOW_ALIASES = {
     "hybrid": "global-sso-browser",
     "passkey_only": "passkey-only-browser",
     "password_only": "password-only-browser",
-    "apple_passkey": "passkey-only-browser",
 }
 
 _APPLE_APP_ID_RE = re.compile(r"^[A-Z0-9]{10}\.[A-Za-z0-9][A-Za-z0-9.\-]{1,128}$")
-
-
-def _parse_apple_passkey_fields(apple_app_id_raw, aasa_domains_raw):
-    """校验 Apple Passkey 客户端的 App ID (TEAMID.BundleID) 与关联 AASA 域名列表"""
-    app_id = (apple_app_id_raw or "").strip()
-    if not _APPLE_APP_ID_RE.fullmatch(app_id):
-        return None, None, "Apple App ID 格式非法（需为 10 位 TeamID.BundleID，例如: ABCD123456.com.example.app）"
-    domains = []
-    for item in re.split(r"[\r\n,;\s]+", aasa_domains_raw or ""):
-        d = item.strip().lower()
-        if not d:
-            continue
-        if d.startswith("https://"):
-            d = d[8:]
-        elif d.startswith("http://"):
-            d = d[7:]
-        d = d.split("/")[0].split(":")[0].strip()
-        if not is_valid_domain(d):
-            return None, None, f"关联域名格式非法: '{item.strip()}'"
-        if d not in domains:
-            domains.append(d)
-    if not domains:
-        default_rp = _get_effective_webauthn_rp_id()
-        if default_rp and is_valid_domain(default_rp):
-            domains.append(default_rp)
-        else:
-            return None, None, "请至少填写一个合法的 Passkey / AASA 关联域名"
-    return app_id, domains, None
 
 def _parse_oidc_client_uris(redirect_uris_raw, post_logout_raw, allow_custom_schemes=False):
     """校验并规范化 OIDC 客户端的 Redirect URIs 与 Post-Logout Redirect URIs"""
@@ -6344,8 +6315,6 @@ def api_list_oidc_clients():
             "client_secret": secret,
             "auth_method": auth_method,
             "browser_flow": browser_flow_alias or "默认流",
-            "apple_app_id": meta.get("apple_app_id") or "",
-            "aasa_domains": meta.get("aasa_domains") or [],
             "created_at": created_at,
             "is_system": is_system
         })
@@ -6364,10 +6333,7 @@ def api_create_oidc_client():
     post_logout_raw = request.form.get("post_logout_redirect_uris", "").strip()
     auth_method = request.form.get("auth_method", "hybrid").strip().lower()
     description = request.form.get("description", "").strip()
-    is_apple_passkey = (auth_method == "apple_passkey")
-    public_client = is_apple_passkey or (request.form.get("public_client", "false").strip().lower() in ("true", "1", "on", "yes"))
-    apple_app_id = ""
-    aasa_domains = []
+    public_client = request.form.get("public_client", "false").strip().lower() in ("true", "1", "on", "yes")
 
     if not name:
         return jsonify({"success": False, "error": "请输入应用名称"}), 400
@@ -6386,16 +6352,6 @@ def api_create_oidc_client():
 
     if client_id in SYSTEM_RESERVED_CLIENT_IDS or client_id in ALL_GLOBAL_SSO_CLIENTS:
         return jsonify({"success": False, "error": "该 Client ID 为系统保留名称，禁止使用"}), 400
-
-    if is_apple_passkey:
-        apple_app_id, aasa_domains, apple_err = _parse_apple_passkey_fields(
-            request.form.get("apple_app_id", ""),
-            request.form.get("aasa_domains", ""),
-        )
-        if apple_err:
-            return jsonify({"success": False, "error": apple_err}), 400
-        if not redirect_uris_raw:
-            redirect_uris_raw = DEFAULT_NATIVE_REDIRECT_URI
 
     # 检查是否已存在
     existing, code, _ = call_keycloak_api("clients", "GET", params={"clientId": client_id})
@@ -6445,36 +6401,21 @@ def api_create_oidc_client():
             _ensure_client_audience_mapper(created_list[0].get("id"), client_id)
     now_iso = datetime.now().isoformat()
     def _add_meta(local_meta):
-        meta_entry = {
+        local_meta[client_id] = {
             "name": name,
             "auth_method": auth_method,
             "description": description,
             "created_at": now_iso
         }
-        if is_apple_passkey:
-            meta_entry["apple_app_id"] = apple_app_id
-            meta_entry["aasa_domains"] = aasa_domains
-        local_meta[client_id] = meta_entry
     _update_oidc_clients_atomic(_add_meta)
 
-    aasa_info = {}
-    if is_apple_passkey:
-        _, aasa_info = sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
-
     log(f"成功创建 OIDC 客户端应用: {name} ({client_id}), 认证策略: {auth_method}")
-    msg = f"OIDC 客户端应用 '{name}' 已成功创建！"
-    if is_apple_passkey and aasa_info.get("external_domains"):
-        ext = ", ".join(aasa_info["external_domains"])
-        msg += f"（提示：{ext} 未在本机 OpenResty 托管，请确保该域名对外返回 /.well-known/apple-app-site-association）"
     return jsonify({
         "success": True,
         "client_id": client_id,
         "client_secret": secret_val,
         "name": name,
-        "apple_app_id": apple_app_id,
-        "aasa_domains": aasa_domains,
-        "aasa_sync": aasa_info,
-        "msg": msg
+        "msg": f"OIDC 客户端应用 '{name}' 已成功创建！"
     })
 
 @app.route('/api/oidc/clients/<client_id>', methods=['PUT', 'POST'])
@@ -6503,22 +6444,7 @@ def api_update_oidc_client(client_id):
     auth_method = request.form.get("auth_method", "hybrid").strip().lower()
     if auth_method not in OIDC_AUTH_FLOW_ALIASES:
         return jsonify({"success": False, "error": "认证方式无效"}), 400
-    is_apple_passkey = (auth_method == "apple_passkey")
-    if is_apple_passkey:
-        is_public = True
     description = request.form.get("description", "").strip()
-
-    apple_app_id = ""
-    aasa_domains = []
-    if is_apple_passkey:
-        apple_app_id, aasa_domains, apple_err = _parse_apple_passkey_fields(
-            request.form.get("apple_app_id", ""),
-            request.form.get("aasa_domains", ""),
-        )
-        if apple_err:
-            return jsonify({"success": False, "error": apple_err}), 400
-        if not redirect_uris_raw:
-            redirect_uris_raw = DEFAULT_NATIVE_REDIRECT_URI
 
     unique_r_uris, web_origins, post_logout_attr, uri_err = _parse_oidc_client_uris(
         redirect_uris_raw, post_logout_raw, allow_custom_schemes=is_public
@@ -6550,33 +6476,16 @@ def api_update_oidc_client(client_id):
     if is_public:
         _ensure_client_audience_mapper(c_uuid, client_id)
 
-    prev_meta = load_oidc_clients().get(client_id, {})
-    had_apple = prev_meta.get("auth_method") == "apple_passkey" or bool(prev_meta.get("apple_app_id"))
-
     def _upd_meta(local_meta):
         if client_id not in local_meta:
             local_meta[client_id] = {}
         local_meta[client_id]["name"] = name
         local_meta[client_id]["auth_method"] = auth_method
         local_meta[client_id]["description"] = description
-        if is_apple_passkey:
-            local_meta[client_id]["apple_app_id"] = apple_app_id
-            local_meta[client_id]["aasa_domains"] = aasa_domains
-        else:
-            local_meta[client_id].pop("apple_app_id", None)
-            local_meta[client_id].pop("aasa_domains", None)
     _update_oidc_clients_atomic(_upd_meta)
 
-    aasa_info = {}
-    if is_apple_passkey or had_apple:
-        _, aasa_info = sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
-
     log(f"已成功更新 OIDC 客户端应用: {name} ({client_id})")
-    msg = f"客户端应用 '{name}' 已成功更新！"
-    if is_apple_passkey and aasa_info.get("external_domains"):
-        ext = ", ".join(aasa_info["external_domains"])
-        msg += f"（提示：{ext} 未在本机 OpenResty 托管，请确保该域名对外返回 /.well-known/apple-app-site-association）"
-    return jsonify({"success": True, "msg": msg, "aasa_sync": aasa_info})
+    return jsonify({"success": True, "msg": f"客户端应用 '{name}' 已成功更新！"})
 
 @app.route('/api/oidc/clients/<client_id>/secret/regenerate', methods=['POST'])
 def api_regenerate_oidc_client_secret(client_id):
@@ -6617,7 +6526,6 @@ def api_delete_oidc_client(client_id):
     # 如果 Keycloak 中已不存在该客户端（例如已手动删除），直接清理本地元数据并返回成功
     if code != 200 or not isinstance(clients_res, list) or not clients_res:
         _update_oidc_clients_atomic(_del_meta)
-        sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
         log(f"已清理本地 OIDC 客户端应用元数据: {client_id}")
         return jsonify({"success": True, "msg": f"客户端应用 '{client_id}' 已成功删除！"})
 
@@ -6625,7 +6533,6 @@ def api_delete_oidc_client(client_id):
     del_res, del_code, del_err = call_keycloak_api(f"clients/{c_uuid}", "DELETE")
     if del_code in (200, 204, 404):
         _update_oidc_clients_atomic(_del_meta)
-        sync_all_apple_aasa_configs(reload_nginx=not _in_test_env())
         log(f"已成功删除 OIDC 客户端应用: {client_id}")
         return jsonify({"success": True, "msg": f"客户端应用 '{client_id}' 已成功删除！"})
 
