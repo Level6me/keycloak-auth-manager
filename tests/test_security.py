@@ -1354,5 +1354,143 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 self.assertEqual(created_mappers[0]["protocolMapper"], "oidc-audience-mapper")
                 self.assertEqual(created_mappers[0]["config"]["included.client.audience"], "mobile-native")
 
+    def test_headless_native_passkey_webauthn_jwks_and_aasa(self):
+        """验证纯原生 Passkey 端到端密码学链路：COSE ES256 验签、防重放、RS256 JWT + JWKS、Refresh 撤销与 Apple AASA"""
+        import base64
+        import hashlib
+        import tempfile
+        from unittest.mock import patch
+        from cryptography.hazmat.backends import default_backend
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+        import app as kam_app
+
+        # 1. 生成真实 EC P-256 密钥对并编码为标准 WebAuthn COSE_Key CBOR
+        priv_ec = ec.generate_private_key(ec.SECP256R1(), default_backend())
+        nums = priv_ec.public_key().public_numbers()
+        x_b = nums.x.to_bytes(32, "big")
+        y_b = nums.y.to_bytes(32, "big")
+        # CBOR Map(5): {1: 2, 3: -7, -1: 1, -2: x_b, -3: y_b}
+        cose_cbor = (
+            b"\xa5"
+            b"\x01\x02"
+            b"\x03\x26"
+            b"\x20\x01"
+            b"\x21\x58\x20" + x_b +
+            b"\x22\x58\x20" + y_b
+        )
+        cose_b64 = base64.b64encode(cose_cbor).decode("ascii")
+        cred_id_raw = b"test-apple-passkey-id-01"
+        cred_id_b64url = kam_app._b64url_encode(cred_id_raw)
+        rp_id = "sso.example.com"
+
+        fake_user = {"id": "uid-pk-1", "username": "alice", "email": "alice@example.com", "enabled": True}
+        fake_creds = [{
+            "id": "cred-rec-1",
+            "type": "webauthn-passwordless",
+            "credentialData": json.dumps({
+                "credentialId": base64.b64encode(cred_id_raw).decode("ascii"),
+                "credentialPublicKey": cose_b64,
+                "counter": 1,
+            }),
+        }]
+
+        def fake_fetch_all(endpoint, params=None):
+            if endpoint == "users":
+                return [fake_user], 200, ""
+            return [], 200, ""
+
+        def fake_call_kc(endpoint, method="GET", json_data=None, params=None):
+            if endpoint == "users/uid-pk-1/credentials":
+                return fake_creds, 200, ""
+            if endpoint == "users/uid-pk-1":
+                return fake_user, 200, ""
+            return {}, 200, ""
+
+        client = kam_app.app.test_client()
+        with patch.object(kam_app, "ADMIN_PASSWORD", "StrongPass!23"), \
+             patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", f"https://{rp_id}")), \
+             patch.object(kam_app, "_fetch_all_keycloak_items", side_effect=fake_fetch_all), \
+             patch.object(kam_app, "call_keycloak_api", side_effect=fake_call_kc):
+
+            # A. 获取挑战
+            opt_res = client.post("/native-auth/passkey/options", json={})
+            self.assertEqual(opt_res.status_code, 200)
+            opts = json.loads(opt_res.get_data(as_text=True))
+            self.assertEqual(opts["rp_id"], rp_id)
+            challenge = opts["challenge"]
+            challenge_id = opts["challenge_id"]
+
+            # B. 模拟 Apple ASAuthorizationPlatformPublicKeyCredentialAssertion 生成真实签名
+            client_data = json.dumps({
+                "type": "webauthn.get",
+                "challenge": challenge,
+                "origin": f"https://{rp_id}",
+            }).encode("utf-8")
+            auth_data = hashlib.sha256(rp_id.encode("utf-8")).digest() + bytes([0x05]) + (1).to_bytes(4, "big")
+            sig = priv_ec.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+
+            verify_payload = {
+                "challenge_id": challenge_id,
+                "credential_id": cred_id_b64url,
+                "client_data_json": kam_app._b64url_encode(client_data),
+                "authenticator_data": kam_app._b64url_encode(auth_data),
+                "signature": kam_app._b64url_encode(sig),
+            }
+            v_res = client.post("/native-auth/passkey/verify", json=verify_payload)
+            self.assertEqual(v_res.status_code, 200, v_res.get_data(as_text=True))
+            v_body = json.loads(v_res.get_data(as_text=True))
+            self.assertEqual(v_body["username"], "alice")
+            jwt_tok = v_body["access_token"]
+            rt_tok = v_body["refresh_token"]
+
+            # C. 防重放：同一 challenge_id 第二次提交必须被拒 (401)
+            replay_res = client.post("/native-auth/passkey/verify", json=verify_payload)
+            self.assertEqual(replay_res.status_code, 401)
+
+            # D. 使用 /native-auth/jwks.json 公钥验证签发的 RS256 JWT
+            oid_res = client.get("/native-auth/.well-known/openid-configuration")
+            self.assertEqual(oid_res.status_code, 200)
+            jwks_res = client.get("/native-auth/jwks.json")
+            self.assertEqual(jwks_res.status_code, 200)
+            jwk = json.loads(jwks_res.get_data(as_text=True))["keys"][0]
+            pub_rsa = rsa.RSAPublicNumbers(
+                int.from_bytes(kam_app._b64_decode_any(jwk["e"]), "big"),
+                int.from_bytes(kam_app._b64_decode_any(jwk["n"]), "big"),
+            ).public_key(default_backend())
+            h_part, p_part, s_part = jwt_tok.split(".")
+            pub_rsa.verify(
+                kam_app._b64_decode_any(s_part),
+                f"{h_part}.{p_part}".encode("ascii"),
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+            claims = json.loads(kam_app._b64_decode_any(p_part).decode("utf-8"))
+            self.assertEqual(claims["preferred_username"], "alice")
+            self.assertEqual(claims["aud"], kam_app.GLOBAL_NATIVE_PASSKEY_CLIENT_ID)
+
+            # E. Refresh 正常换票 & 账号停用后即时失效
+            rf_res = client.post("/native-auth/passkey/refresh", json={"refresh_token": rt_tok})
+            self.assertEqual(rf_res.status_code, 200)
+            fake_user["enabled"] = False
+            rf_disabled = client.post("/native-auth/passkey/refresh", json={"refresh_token": rt_tok})
+            self.assertEqual(rf_disabled.status_code, 401)
+
+        # 2. 验证 Apple AASA 独立文件生成与非法 AppID 过滤
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kc_root = os.path.join(tmpdir, "root.conf")
+            with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", f"https://{rp_id}")), \
+                 patch.object(kam_app, "get_proxy_conf_path", return_value=kc_root):
+                ok_aasa, aasa_path = kam_app.sync_apple_aasa_config(
+                    apps=["ABCD123456.com.example.app", "bad-id;injection"],
+                    reload_nginx=False,
+                )
+                self.assertTrue(ok_aasa)
+                with open(aasa_path, "r", encoding="utf-8") as af:
+                    aasa_conf = af.read()
+                self.assertIn("location = /.well-known/apple-app-site-association", aasa_conf)
+                self.assertIn("ABCD123456.com.example.app", aasa_conf)
+                self.assertNotIn("bad-id", aasa_conf)
+
 if __name__ == '__main__':
     unittest.main()

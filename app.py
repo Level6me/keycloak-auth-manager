@@ -535,8 +535,16 @@ def set_csrf_cookie(response):
 
 @app.before_request
 def check_auth():
-    # 静态资源放行
-    if request.path.startswith('/static/') or request.path in ('/favicon.ico', '/favicon.svg'):
+    # 静态资源与原生客户端只读发现/Passkey 认证端点放行（内部自带速率限制与 WebAuthn 密码学验签）
+    if (request.path.startswith('/static/')
+            or request.path in ('/favicon.ico', '/favicon.svg')
+            or request.path in (
+                '/native-auth/.well-known/openid-configuration',
+                '/native-auth/jwks.json',
+                '/native-auth/passkey/options',
+                '/native-auth/passkey/verify',
+                '/native-auth/passkey/refresh',
+            )):
         return None
 
     # ─── 漏洞 S1 彻底封堵：系统未初始化管理密码时，强制阻断所有数据接口与页面，仅允许访问初始化向导 ───
@@ -2081,7 +2089,7 @@ def _ensure_sso_redis_container():
     return None, None
 
 
-def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True, session_ttl_days=None, redis_url=None, redis_password=None, extra_jwt_audiences=None):
+def _ensure_single_sso_container(container_name, client_id, client_secret, port, cookie_secret, cookie_domains_str, safe_whitelist, cookie_secure=True, session_ttl_days=None, redis_url=None, redis_password=None, extra_jwt_audiences=None, extra_jwt_issuers=None):
     """启动或重载指定的 oauth2-proxy 常驻代理容器服务（支持 Redis Session Store、原生 Bearer JWT 验签、自定义免登录天数与配置哈希幂等）"""
     with _sso_container_lock:
         _, _, kc_issuer_base = get_keycloak_admin_credentials()
@@ -2091,6 +2099,9 @@ def _ensure_single_sso_container(container_name, client_id, client_secret, port,
             for aud in (extra_jwt_audiences or [])
             if aud
         ]
+        for pair in (extra_jwt_issuers or []):
+            if pair and pair not in extra_jwt_pairs:
+                extra_jwt_pairs.append(pair)
         try:
             ttl_days = max(1, min(365, int(session_ttl_days if session_ttl_days is not None else SESSION_TTL_DAYS)))
         except (ValueError, TypeError):
@@ -2348,6 +2359,8 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             _sync_keycloak_session_timeouts(SESSION_TTL_DAYS)
         redis_url, redis_pwd = _ensure_sso_redis_container()
 
+        native_passkey_jwt_issuer = f"http://127.0.0.1:{int(WEB_PORT or 8088)}/native-auth={GLOBAL_NATIVE_PASSKEY_CLIENT_ID}"
+
         # 4. 启动/维护混合 SSO 代理容器 (127.0.0.1:4180，兼容混合与 Passkey 原生 Bearer JWT)
         c_ok1, c_err1 = _ensure_single_sso_container(
             container_name=GLOBAL_SSO_CONTAINER,
@@ -2361,7 +2374,8 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             session_ttl_days=SESSION_TTL_DAYS,
             redis_url=redis_url,
             redis_password=redis_pwd,
-            extra_jwt_audiences=[GLOBAL_NATIVE_SSO_CLIENT_ID, GLOBAL_NATIVE_PASSKEY_CLIENT_ID]
+            extra_jwt_audiences=[GLOBAL_NATIVE_SSO_CLIENT_ID, GLOBAL_NATIVE_PASSKEY_CLIENT_ID],
+            extra_jwt_issuers=[native_passkey_jwt_issuer]
         )
         if not c_ok1:
             return False, c_err1
@@ -2379,7 +2393,8 @@ def ensure_global_sso_container(extra_domain=None, extra_ssl_enabled=None, extra
             session_ttl_days=SESSION_TTL_DAYS,
             redis_url=redis_url,
             redis_password=redis_pwd,
-            extra_jwt_audiences=[GLOBAL_NATIVE_PASSKEY_CLIENT_ID]
+            extra_jwt_audiences=[GLOBAL_NATIVE_PASSKEY_CLIENT_ID],
+            extra_jwt_issuers=[native_passkey_jwt_issuer]
         )
         if not c_ok2:
             return False, c_err2
@@ -3095,7 +3110,8 @@ end
         well_known_block = ""
         if safe_kc_url:
             issuer_clean = f"{safe_kc_url}/realms/master"
-            discovery_payload = json.dumps({
+            kc_hostname = urlparse(safe_kc_url).hostname or ""
+            discovery_obj = {
                 "auth_type": "oidc",
                 "issuer": issuer_clean,
                 "authorization_endpoint": f"{issuer_clean}/protocol/openid-connect/auth",
@@ -3106,7 +3122,27 @@ end
                 "pkce": "S256",
                 "scope": "openid profile email",
                 "redirect_uri": DEFAULT_NATIVE_REDIRECT_URI,
-            }, ensure_ascii=True, separators=(",", ":"))
+            }
+            native_passkey_proxy_block = ""
+            if allow_passkey and kc_hostname:
+                discovery_obj["native_passkey"] = {
+                    "rp_id": kc_hostname,
+                    "options_endpoint": "/native-auth/passkey/options",
+                    "verify_endpoint": "/native-auth/passkey/verify",
+                    "refresh_endpoint": "/native-auth/passkey/refresh",
+                }
+                native_passkey_proxy_block = f"""# 原生 Passkey 无浏览器直连认证接口（直连本机管理端验签，零网页弹窗）
+location ^~ /native-auth/passkey/ {{
+    proxy_pass http://127.0.0.1:{int(WEB_PORT or 8088)}/native-auth/passkey/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $real_proto;
+    add_header Cache-Control "no-store";
+}}
+
+"""
+            discovery_payload = json.dumps(discovery_obj, ensure_ascii=True, separators=(",", ":"))
             well_known_block = f"""# 原生客户端标准 OIDC 发现元数据（纯公开只读，不含任何密钥）
 location = /.well-known/auth-client.json {{
     default_type application/json;
@@ -3115,7 +3151,7 @@ location = /.well-known/auth-client.json {{
     return 200 '{discovery_payload}';
 }}
 
-"""
+""" + native_passkey_proxy_block
 
         # 完整全局 SSO 认证反代（全部采用标准单行 *_by_lua_file 指令且避免空双引号字面量，100% 兼容 1Panel Go Nginx Parser）
         new_content = well_known_block + """# OAuth2 全局 SSO 认证路径 - 需要大缓冲区处理 cookie
@@ -6510,6 +6546,526 @@ def init_background_startup_checks():
 
     t = threading.Thread(target=_run, daemon=True)
     t.start()
+
+
+# ─── 原生 Passkey（Apple ASAuthorizationController / Android Credential Manager）无浏览器直连认证与 JWKS 引擎 ───
+NATIVE_JWT_KEY_FILE = "/opt/keycloak-auth-manager/native_jwt_key.pem"
+NATIVE_ACCESS_TOKEN_TTL = 900          # 15 分钟短时 JWT
+NATIVE_REFRESH_TOKEN_TTL = 30 * 86400  # 30 天可撤销刷新令牌
+NATIVE_CHALLENGE_TTL = 120             # 120 秒一次性挑战
+
+_native_jwt_lock = threading.Lock()
+_native_jwt_private_key = None
+_native_jwt_kid = None
+_native_challenges_lock = threading.Lock()
+_native_challenges = {}  # challenge_id -> {challenge, rp_id, exp, site_host}
+
+
+def _b64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64_decode_any(text):
+    """兼容标准 Base64 与 Base64URL（带或不带 = 填充）"""
+    if not text or not isinstance(text, str):
+        raise ValueError("empty base64")
+    s = text.strip().replace("-", "+").replace("_", "/")
+    pad = (-len(s)) % 4
+    if pad:
+        s += "=" * pad
+    return base64.b64decode(s)
+
+
+def _cbor_decode_one(buf, offset):
+    """零依赖极简 CBOR 解码器（覆盖 WebAuthn COSE_Key 所需的整数、字节串、文本串与 Map）"""
+    if offset >= len(buf):
+        raise ValueError("truncated CBOR")
+    initial = buf[offset]
+    offset += 1
+    major = initial >> 5
+    addl = initial & 0x1F
+
+    def _read_uint(ai, pos):
+        if ai < 24:
+            return ai, pos
+        if ai == 24:
+            return buf[pos], pos + 1
+        if ai == 25:
+            return int.from_bytes(buf[pos:pos + 2], "big"), pos + 2
+        if ai == 26:
+            return int.from_bytes(buf[pos:pos + 4], "big"), pos + 4
+        if ai == 27:
+            return int.from_bytes(buf[pos:pos + 8], "big"), pos + 8
+        raise ValueError(f"unsupported CBOR additional info {ai}")
+
+    val, offset = _read_uint(addl, offset)
+    if major == 0:
+        return val, offset
+    if major == 1:
+        return -1 - val, offset
+    if major == 2:
+        end = offset + val
+        if end > len(buf):
+            raise ValueError("truncated CBOR bytes")
+        return bytes(buf[offset:end]), end
+    if major == 3:
+        end = offset + val
+        if end > len(buf):
+            raise ValueError("truncated CBOR text")
+        return buf[offset:end].decode("utf-8"), end
+    if major == 4:
+        arr = []
+        for _ in range(val):
+            item, offset = _cbor_decode_one(buf, offset)
+            arr.append(item)
+        return arr, offset
+    if major == 5:
+        mp = {}
+        for _ in range(val):
+            k, offset = _cbor_decode_one(buf, offset)
+            v, offset = _cbor_decode_one(buf, offset)
+            mp[k] = v
+        return mp, offset
+    raise ValueError(f"unsupported CBOR major type {major}")
+
+
+def _cose_key_to_public_key(raw_key_bytes):
+    """将 Keycloak 存储的 COSE_Key CBOR 字节（或 SPKI DER）解析为 cryptography 公钥与算法"""
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    try:
+        cose, _ = _cbor_decode_one(raw_key_bytes, 0)
+        if isinstance(cose, dict):
+            kty = cose.get(1)
+            alg = cose.get(3)
+            if kty == 2:  # EC2
+                crv = cose.get(-1)
+                x = int.from_bytes(cose.get(-2), "big")
+                y = int.from_bytes(cose.get(-3), "big")
+                curve = ec.SECP256R1() if crv == 1 else (ec.SECP384R1() if crv == 2 else None)
+                if curve is None:
+                    raise ValueError(f"unsupported EC curve {crv}")
+                pub = ec.EllipticCurvePublicNumbers(x, y, curve).public_key(default_backend())
+                return pub, alg or (-7 if crv == 1 else -35)
+            if kty == 3:  # RSA
+                n = int.from_bytes(cose.get(-1), "big")
+                e = int.from_bytes(cose.get(-2), "big")
+                pub = rsa.RSAPublicNumbers(e, n).public_key(default_backend())
+                return pub, alg or -257
+    except Exception:
+        pass
+    # 兼容旧版 SPKI DER 公钥格式
+    pub = serialization.load_der_public_key(raw_key_bytes, backend=default_backend())
+    return pub, -7 if isinstance(pub, ec.EllipticCurvePublicKey) else -257
+
+
+def _verify_webauthn_assertion(rp_id, expected_challenge, client_data_b64, auth_data_b64, sig_b64, public_key_b64):
+    """严格按 W3C WebAuthn L2 标准验证客户端 Passkey 断言签名（ES256 / ES384 / RS256）"""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+
+    client_data_bytes = _b64_decode_any(client_data_b64)
+    auth_data_bytes = _b64_decode_any(auth_data_b64)
+    sig_bytes = _b64_decode_any(sig_b64)
+    pub_bytes = _b64_decode_any(public_key_b64)
+
+    cd = json.loads(client_data_bytes.decode("utf-8"))
+    if cd.get("type") != "webauthn.get":
+        return False, "invalid_client_data_type"
+    if not hmac.compare_digest(str(cd.get("challenge") or ""), str(expected_challenge)):
+        return False, "challenge_mismatch"
+    origin = str(cd.get("origin") or "").rstrip("/")
+    expected_origin = f"https://{rp_id}"
+    if origin != expected_origin and not origin.startswith(expected_origin + ":"):
+        return False, f"origin_mismatch:{origin}"
+
+    if len(auth_data_bytes) < 37:
+        return False, "auth_data_too_short"
+    expected_rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    if not hmac.compare_digest(auth_data_bytes[:32], expected_rp_hash):
+        return False, "rp_id_hash_mismatch"
+    flags = auth_data_bytes[32]
+    if (flags & 0x01) == 0:
+        return False, "user_not_present"
+    if (flags & 0x04) == 0:
+        return False, "user_not_verified"
+
+    signed_payload = auth_data_bytes + hashlib.sha256(client_data_bytes).digest()
+    pub_key, alg = _cose_key_to_public_key(pub_bytes)
+    try:
+        if isinstance(pub_key, ec.EllipticCurvePublicKey):
+            hash_alg = hashes.SHA384() if alg == -35 else hashes.SHA256()
+            pub_key.verify(sig_bytes, signed_payload, ec.ECDSA(hash_alg))
+            return True, ""
+        if isinstance(pub_key, rsa.RSAPublicKey):
+            pub_key.verify(sig_bytes, signed_payload, padding.PKCS1v15(), hashes.SHA256())
+            return True, ""
+        return False, "unsupported_public_key_type"
+    except Exception:
+        return False, "invalid_signature"
+
+
+def _get_native_jwt_key():
+    """加载或生成持久化的 RS256 签名密钥，用于签发经 oauth2-proxy 离线验签的原生 Passkey JWT"""
+    global _native_jwt_private_key, _native_jwt_kid
+    with _native_jwt_lock:
+        if _native_jwt_private_key is not None and _native_jwt_kid is not None:
+            return _native_jwt_private_key, _native_jwt_kid
+        from cryptography.hazmat.backends import default_backend
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key_path = "/tmp/test_native_jwt_key.pem" if _in_test_env() else NATIVE_JWT_KEY_FILE
+        if os.path.exists(key_path):
+            with open(key_path, "rb") as kf:
+                priv = serialization.load_pem_private_key(kf.read(), password=None, backend=default_backend())
+        else:
+            priv = rsa.generate_private_key(public_exponent=65537, key_size=2048, backend=default_backend())
+            os.makedirs(os.path.dirname(key_path), exist_ok=True)
+            pem = priv.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, pem)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
+
+        pub_der = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        _native_jwt_private_key = priv
+        _native_jwt_kid = hashlib.sha256(pub_der).hexdigest()[:16]
+        return _native_jwt_private_key, _native_jwt_kid
+
+
+def _native_jwt_issuer_url():
+    return f"http://127.0.0.1:{int(WEB_PORT or 8088)}/native-auth"
+
+
+def _get_native_jwks():
+    priv, kid = _get_native_jwt_key()
+    nums = priv.public_key().public_numbers()
+    n_bytes = nums.n.to_bytes((nums.n.bit_length() + 7) // 8, "big")
+    e_bytes = nums.e.to_bytes((nums.e.bit_length() + 7) // 8, "big")
+    return {
+        "keys": [
+            {
+                "kty": "RSA",
+                "alg": "RS256",
+                "use": "sig",
+                "kid": kid,
+                "n": _b64url_encode(n_bytes),
+                "e": _b64url_encode(e_bytes),
+            }
+        ]
+    }
+
+
+def _mint_native_access_token(user_id, username, email=None, ttl=NATIVE_ACCESS_TOKEN_TTL):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    priv, kid = _get_native_jwt_key()
+    now = int(time.time())
+    header = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    payload = {
+        "iss": _native_jwt_issuer_url(),
+        "sub": str(user_id),
+        "aud": GLOBAL_NATIVE_PASSKEY_CLIENT_ID,
+        "preferred_username": str(username),
+        "email": str(email or username),
+        "email_verified": True,
+        "iat": now,
+        "exp": now + int(ttl),
+        "amr": ["hwk", "uv"],
+    }
+    h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    sig = priv.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    return f"{h_b64}.{p_b64}.{_b64url_encode(sig)}"
+
+
+def _mint_native_refresh_token(user_id, username, email=None, ttl=NATIVE_REFRESH_TOKEN_TTL):
+    now = int(time.time())
+    body = {
+        "v": 1,
+        "sub": str(user_id),
+        "u": str(username),
+        "e": str(email or username),
+        "iat": now,
+        "exp": now + int(ttl),
+        "jti": secrets.token_hex(12),
+    }
+    p_b64 = _b64url_encode(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+    mac = hmac.new(str(app.secret_key).encode("utf-8"), f"native-rt|{p_b64}".encode("ascii"), hashlib.sha256).digest()
+    return f"nrt1.{p_b64}.{_b64url_encode(mac)}"
+
+
+def _verify_native_refresh_token(token):
+    if not token or not isinstance(token, str) or not token.startswith("nrt1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, p_b64, sig_b64 = parts
+    expected = _b64url_encode(
+        hmac.new(str(app.secret_key).encode("utf-8"), f"native-rt|{p_b64}".encode("ascii"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(sig_b64, expected):
+        return None
+    try:
+        payload = json.loads(_b64_decode_any(p_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if int(payload.get("exp") or 0) < int(time.time()):
+        return None
+    return payload
+
+
+def _find_keycloak_webauthn_credential(cred_id_bytes):
+    """在 Keycloak 已启用用户的 webauthn-passwordless 凭据中精确匹配 credentialId"""
+    users, code, _ = _fetch_all_keycloak_items("users")
+    if code != 200 or not isinstance(users, list):
+        return None, None
+    for u in users:
+        if not u.get("enabled", True):
+            continue
+        uid = u.get("id")
+        if not uid:
+            continue
+        creds, ccode, _ = call_keycloak_api(f"users/{uid}/credentials", "GET")
+        if ccode != 200 or not isinstance(creds, list):
+            continue
+        for c in creds:
+            ctype = str(c.get("type") or "").lower()
+            if "webauthn" not in ctype:
+                continue
+            cd_raw = c.get("credentialData")
+            try:
+                cd = json.loads(cd_raw) if isinstance(cd_raw, str) else cd_raw
+                if not isinstance(cd, dict):
+                    continue
+                stored_id_b = _b64_decode_any(cd.get("credentialId", ""))
+                if hmac.compare_digest(stored_id_b, cred_id_bytes):
+                    return u, cd
+            except Exception:
+                continue
+    return None, None
+
+
+def sync_apple_aasa_config(apps=None, reload_nginx=True):
+    """通用管理 Keycloak 域名下的 /.well-known/apple-app-site-association（独立 aasa.conf，不修改原反代）"""
+    _, _, kc_public_url = get_keycloak_admin_credentials()
+    kc_host = urlparse(kc_public_url or "").hostname or ""
+    if not kc_host or not is_valid_domain(kc_host):
+        return False, "未配置有效的 Keycloak 域名"
+
+    if apps is None:
+        cfg = _read_json_file_safe(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else {}
+        apps = cfg.get("apple_webcredentials_apps") or []
+    clean_apps = []
+    app_id_re = re.compile(r"^[A-Z0-9]{10}\.[A-Za-z0-9][A-Za-z0-9.\-]{1,128}$")
+    for item in apps:
+        s = str(item or "").strip()
+        if app_id_re.fullmatch(s) and s not in clean_apps:
+            clean_apps.append(s)
+
+    root_conf = get_proxy_conf_path(kc_host)
+    if not root_conf:
+        return False, f"未找到 Keycloak 域名 {kc_host} 的 OpenResty 反代目录"
+    aasa_conf = os.path.join(os.path.dirname(root_conf), "aasa.conf")
+
+    if not clean_apps:
+        if os.path.exists(aasa_conf):
+            os.remove(aasa_conf)
+            if reload_nginx:
+                reload_openresty()
+        return True, "已清理 AASA 配置"
+
+    payload = json.dumps({"webcredentials": {"apps": clean_apps}}, ensure_ascii=True, separators=(",", ":"))
+    content = (
+        "# Apple Associated Domains (Passkey webcredentials) — 公开只读元数据\n"
+        "location = /.well-known/apple-app-site-association {\n"
+        "    default_type application/json;\n"
+        '    add_header Cache-Control "public, max-age=300";\n'
+        '    add_header X-Content-Type-Options "nosniff";\n'
+        f"    return 200 '{payload}';\n"
+        "}\n"
+    )
+    directory = os.path.dirname(aasa_conf)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, prefix=".aasa-", delete=False) as tf:
+        tmp_path = tf.name
+        tf.write(content)
+        tf.flush()
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, aasa_conf)
+    if reload_nginx and not reload_openresty():
+        return False, "OpenResty 重载失败"
+    log(f"已同步 Apple Passkey AASA 配置至 {kc_host} (apps={len(clean_apps)})")
+    return True, aasa_conf
+
+
+@app.route('/native-auth/.well-known/openid-configuration', methods=['GET'])
+def native_auth_openid_config():
+    issuer = _native_jwt_issuer_url()
+    return jsonify({
+        "issuer": issuer,
+        "jwks_uri": f"{issuer}/jwks.json",
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "subject_types_supported": ["public"],
+        "response_types_supported": ["id_token"],
+    })
+
+
+@app.route('/native-auth/jwks.json', methods=['GET'])
+def native_auth_jwks():
+    return jsonify(_get_native_jwks())
+
+
+@app.route('/native-auth/passkey/options', methods=['POST'])
+def native_passkey_options():
+    client_ip = _get_client_ip()
+    if _is_rate_limited(client_ip):
+        return jsonify({"success": False, "error": "请求过于频繁，请稍后再试"}), 429
+
+    _, _, kc_public_url = get_keycloak_admin_credentials()
+    rp_id = urlparse(kc_public_url or "").hostname or ""
+    if not rp_id:
+        return jsonify({"success": False, "error": "服务端未配置 Keycloak 域名"}), 503
+
+    challenge = _b64url_encode(secrets.token_bytes(32))
+    challenge_id = secrets.token_urlsafe(24)
+    now = time.time()
+    site_host = (request.headers.get("Host") or "").split(":")[0].strip().lower()
+
+    with _native_challenges_lock:
+        expired = [k for k, v in _native_challenges.items() if v["exp"] < now]
+        for k in expired:
+            _native_challenges.pop(k, None)
+        if len(_native_challenges) >= 2048:
+            oldest = min(_native_challenges, key=lambda k: _native_challenges[k]["exp"])
+            _native_challenges.pop(oldest, None)
+        _native_challenges[challenge_id] = {
+            "challenge": challenge,
+            "rp_id": rp_id,
+            "exp": now + NATIVE_CHALLENGE_TTL,
+            "site_host": site_host,
+        }
+
+    return jsonify({
+        "challenge_id": challenge_id,
+        "challenge": challenge,
+        "rp_id": rp_id,
+        "timeout_ms": NATIVE_CHALLENGE_TTL * 1000,
+        "user_verification": "required",
+    })
+
+
+@app.route('/native-auth/passkey/verify', methods=['POST'])
+def native_passkey_verify():
+    client_ip = _get_client_ip()
+    if _is_rate_limited(client_ip):
+        return jsonify({"success": False, "error": "认证尝试过于频繁，请稍后再试"}), 429
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"success": False, "error": "请求格式错误"}), 400
+
+    challenge_id = str(body.get("challenge_id") or "").strip()
+    cred_id_b64 = str(body.get("credential_id") or "").strip()
+    client_data_b64 = str(body.get("client_data_json") or "").strip()
+    auth_data_b64 = str(body.get("authenticator_data") or "").strip()
+    sig_b64 = str(body.get("signature") or "").strip()
+
+    if not all([challenge_id, cred_id_b64, client_data_b64, auth_data_b64, sig_b64]):
+        _record_fail(client_ip)
+        return jsonify({"success": False, "error": "缺少 Passkey 断言参数"}), 400
+
+    with _native_challenges_lock:
+        entry = _native_challenges.pop(challenge_id, None)
+    if not entry or entry["exp"] < time.time():
+        _record_fail(client_ip)
+        return jsonify({"success": False, "error": "Passkey 挑战已过期，请重试"}), 401
+
+    try:
+        cred_id_bytes = _b64_decode_any(cred_id_b64)
+    except Exception:
+        _record_fail(client_ip)
+        return jsonify({"success": False, "error": "credential_id 格式非法"}), 400
+
+    user_obj, cred_data = _find_keycloak_webauthn_credential(cred_id_bytes)
+    if not user_obj or not cred_data:
+        _record_fail(client_ip)
+        return jsonify({"success": False, "error": "未找到匹配的 Passkey 凭据或账号已停用"}), 401
+
+    ok, reason = _verify_webauthn_assertion(
+        rp_id=entry["rp_id"],
+        expected_challenge=entry["challenge"],
+        client_data_b64=client_data_b64,
+        auth_data_b64=auth_data_b64,
+        sig_b64=sig_b64,
+        public_key_b64=cred_data.get("credentialPublicKey", ""),
+    )
+    if not ok:
+        _record_fail(client_ip)
+        log(f"原生 Passkey 验签失败 (ip={client_ip}, reason={reason})")
+        return jsonify({"success": False, "error": f"Passkey 签名校验失败（{reason}）"}), 401
+
+    _reset_fail(client_ip)
+    uid = user_obj.get("id")
+    username = user_obj.get("username") or ""
+    email = user_obj.get("email") or username
+
+    access_token = _mint_native_access_token(uid, username, email)
+    refresh_token = _mint_native_refresh_token(uid, username, email)
+    log(f"原生 Passkey 认证通过: user={username} (ip={client_ip})")
+    return jsonify({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "Bearer",
+        "expires_in": NATIVE_ACCESS_TOKEN_TTL,
+        "username": username,
+    })
+
+
+@app.route('/native-auth/passkey/refresh', methods=['POST'])
+def native_passkey_refresh():
+    client_ip = _get_client_ip()
+    if _is_rate_limited(client_ip):
+        return jsonify({"success": False, "error": "请求过于频繁"}), 429
+
+    body = request.get_json(silent=True) or {}
+    rt = str((body if isinstance(body, dict) else {}).get("refresh_token") or "").strip()
+    payload = _verify_native_refresh_token(rt)
+    if not payload:
+        _record_fail(client_ip)
+        return jsonify({"success": False, "error": "刷新令牌无效或已过期"}), 401
+
+    uid = payload.get("sub")
+    user_obj, code, _ = call_keycloak_api(f"users/{uid}", "GET")
+    if code != 200 or not isinstance(user_obj, dict) or not user_obj.get("enabled", True):
+        return jsonify({"success": False, "error": "账号已被停用或删除"}), 401
+
+    username = user_obj.get("username") or payload.get("u") or ""
+    email = user_obj.get("email") or payload.get("e") or username
+    return jsonify({
+        "access_token": _mint_native_access_token(uid, username, email),
+        "refresh_token": _mint_native_refresh_token(uid, username, email),
+        "token_type": "Bearer",
+        "expires_in": NATIVE_ACCESS_TOKEN_TTL,
+        "username": username,
+    })
 
 
 if __name__ == '__main__':
