@@ -393,8 +393,13 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                     self.assertTrue(os.path.exists(aasa_conf))
                     with open(aasa_conf, "r", encoding="utf-8") as af:
                         aasa_txt = af.read()
-                    self.assertIn("AB12CD34EF.com.example.app1", aasa_txt)
-                    self.assertIn("AB12CD34EF.com.example.app2", aasa_txt)
+                    self.assertIn("alias ", aasa_txt)
+                    self.assertNotIn("return 200 '{", aasa_txt)
+                    lua_host_dir, _ = kam_app._get_site_lua_paths("sso.example.com", root_conf)
+                    with open(os.path.join(lua_host_dir, "apple-app-site-association.json"), "r", encoding="utf-8") as jf:
+                        aasa_json_txt = jf.read()
+                    self.assertIn("AB12CD34EF.com.example.app1", aasa_json_txt)
+                    self.assertIn("AB12CD34EF.com.example.app2", aasa_json_txt)
 
                     # 验证站点级解析：支持纯 Bundle ID 自动拼接，也兼容完整 TeamID.BundleID
                     b1, a1, e1 = kam_app._resolve_site_apple_app_id("com.example.app3")
@@ -1367,9 +1372,11 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 )
             self.assertIsNotNone(written)
             self.assertIn("location = /.well-known/auth-client.json", written)
-            m = re.search(r"return 200 '(\{[^']+\})';", written)
-            self.assertIsNotNone(m)
-            meta = json.loads(m.group(1))
+            self.assertIn("alias ", written)
+            self.assertNotIn("return 200 '{", written)
+            lua_host_dir, _ = kam_app._get_site_lua_paths("app.example.com", conf_path)
+            with open(os.path.join(lua_host_dir, "auth-client.json"), "r", encoding="utf-8") as jf:
+                meta = json.load(jf)
             self.assertEqual(meta["issuer"], "https://sso.example.com/realms/master")
             self.assertEqual(meta["client_id"], "global-native-passkey")
             self.assertEqual(meta["auth_mode"], "passkey_only")
@@ -1551,9 +1558,11 @@ class SecurityRegressionTestSuite(unittest.TestCase):
             rf_disabled = client.post("/native-auth/passkey/refresh", json={"refresh_token": rt_tok})
             self.assertEqual(rf_disabled.status_code, 401)
 
-        # 2. 验证 Apple AASA 独立文件生成与非法 AppID 过滤
+        # 2. 验证 Apple AASA 独立文件生成与非法 AppID 过滤（使用 alias 静态 JSON，不含内联花括号）
         with tempfile.TemporaryDirectory() as tmpdir:
-            kc_root = os.path.join(tmpdir, "root.conf")
+            proxy_dir = os.path.join(tmpdir, "proxy")
+            os.makedirs(proxy_dir, exist_ok=True)
+            kc_root = os.path.join(proxy_dir, "root.conf")
             with patch.object(kam_app, "get_keycloak_admin_credentials", return_value=("admin", "pwd", f"https://{rp_id}")), \
                  patch.object(kam_app, "get_proxy_conf_path", return_value=kc_root):
                 ok_aasa, aasa_path = kam_app.sync_apple_aasa_config(
@@ -1564,12 +1573,19 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                 with open(aasa_path, "r", encoding="utf-8") as af:
                     aasa_conf = af.read()
                 self.assertIn("location = /.well-known/apple-app-site-association", aasa_conf)
-                self.assertIn("ABCD123456.com.example.app", aasa_conf)
-                self.assertNotIn("bad-id", aasa_conf)
+                self.assertIn("alias ", aasa_conf)
+                self.assertNotIn("return 200 '{", aasa_conf)
+                lua_host_dir, _ = kam_app._get_site_lua_paths(rp_id, kc_root)
+                with open(os.path.join(lua_host_dir, "apple-app-site-association.json"), "r", encoding="utf-8") as jf:
+                    aasa_json = jf.read()
+                self.assertIn("ABCD123456.com.example.app", aasa_json)
+                self.assertNotIn("bad-id", aasa_json)
 
         # 3. 验证「域名 -> 添加认证/详情弹窗」的 apple_passkey 勾选开关精准控制反代注入与真实 rpId 读取
         with tempfile.TemporaryDirectory() as tmpdir:
-            conf_path = os.path.join(tmpdir, "root.conf")
+            proxy_dir = os.path.join(tmpdir, "proxy")
+            os.makedirs(proxy_dir, exist_ok=True)
+            conf_path = os.path.join(proxy_dir, "root.conf")
             with patch.object(kam_app, "call_keycloak_api", return_value=({"webAuthnPolicyPasswordlessRpId": "example.com"}, 200, "")):
                 self.assertEqual(kam_app._get_effective_webauthn_rp_id(force_refresh=True), "example.com")
             for enabled_flag in (False, True):
@@ -1596,12 +1612,17 @@ class SecurityRegressionTestSuite(unittest.TestCase):
                         proxy_enabled=True,
                         reload_nginx=False,
                     )
+                self.assertIn("alias ", written)
+                self.assertNotIn("return 200 '{", written)
+                lua_host_dir, _ = kam_app._get_site_lua_paths("ci.example.com", conf_path)
+                with open(os.path.join(lua_host_dir, "auth-client.json"), "r", encoding="utf-8") as jf:
+                    discovery_json = jf.read()
                 if enabled_flag:
                     self.assertIn("location ^~ /native-auth/passkey/", written)
-                    self.assertIn('"native_passkey"', written)
+                    self.assertIn('"native_passkey"', discovery_json)
                 else:
                     self.assertNotIn("location ^~ /native-auth/passkey/", written)
-                    self.assertNotIn('"native_passkey"', written)
+                    self.assertNotIn('"native_passkey"', discovery_json)
 
 if __name__ == '__main__':
     unittest.main()

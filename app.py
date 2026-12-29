@@ -3135,6 +3135,7 @@ end
                 }
                 native_passkey_proxy_block = f"""# 原生 Passkey 无浏览器直连认证接口（直连本机管理端验签，零网页弹窗）
 location ^~ /native-auth/passkey/ {{
+{proto_detect_directive}
     proxy_pass http://127.0.0.1:{int(WEB_PORT or 8088)}/native-auth/passkey/;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -3145,12 +3146,13 @@ location ^~ /native-auth/passkey/ {{
 
 """
             discovery_payload = json.dumps(discovery_obj, ensure_ascii=True, separators=(",", ":"))
-            well_known_block = f"""# 原生客户端标准 OIDC 发现元数据（纯公开只读，不含任何密钥）
+            lua_files_to_write["auth-client.json"] = discovery_payload + "\n"
+            well_known_block = f"""# 原生客户端标准 OIDC 发现元数据（静态文件提供，避免内联 JSON 花括号触发 1Panel Go Nginx 解析器 panic）
 location = /.well-known/auth-client.json {{
     default_type application/json;
     add_header Cache-Control "public, max-age=300";
     add_header X-Content-Type-Options "nosniff";
-    return 200 '{discovery_payload}';
+    alias {lua_container_dir}/auth-client.json;
 }}
 
 """ + native_passkey_proxy_block
@@ -3512,22 +3514,40 @@ def create_nginx_auth(domain, oauth_port, target_host, target_port):
     return new_conf
 
 def _ensure_1panel_parser_compatible_proxy_conf(domain):
-    """在调用 1Panel 网站 HTTPS/配置解析 API 前，自动将残留内联 *_by_lua_block 的站点升级为 *_by_lua_file，
-    防止 1Panel v2 Go Nginx 解析器因无法解析 Lua 代码块而 panic 500 甚至锁死 1panel-agent。
+    """在调用 1Panel 网站 HTTPS/配置解析 API 前，自动将残留内联 *_by_lua_block 或内联 JSON (return 200 '{...}')
+    的站点升级为外部脚本/静态文件 + alias，防止 1Panel v2 Go Nginx 解析器 panic 500 甚至锁死 1panel-agent。
     """
     try:
         proxy_conf = get_proxy_conf_path(domain)
-        if not proxy_conf or not os.path.exists(proxy_conf):
+        if not proxy_conf:
+            return
+        # 1. 兼容迁移同级 aasa.conf（如仍含内联 JSON 花括号）
+        aasa_conf = os.path.join(os.path.dirname(proxy_conf), "aasa.conf")
+        if os.path.exists(aasa_conf):
+            with open(aasa_conf, 'r', encoding='utf-8', errors='ignore') as af:
+                aasa_txt = af.read()
+            if "return 200 '{" in aasa_txt or 'return 200 "{' in aasa_txt:
+                m_apps = re.findall(r'"([A-Z0-9]{10}\.[A-Za-z0-9.\-]+)"', aasa_txt)
+                log(f"检测到站点 {domain} 的 aasa.conf 存在旧版内联 JSON，自动迁移为 alias 静态文件...")
+                sync_apple_aasa_config(apps=m_apps if m_apps else None, reload_nginx=True, target_domain=domain)
+
+        if not os.path.exists(proxy_conf):
             return
         with open(proxy_conf, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
-        if "_by_lua_block" not in content and '""' not in content:
+        needs_migrate = (
+            "_by_lua_block" in content
+            or '""' in content
+            or "return 200 '{" in content
+            or 'return 200 "{' in content
+        )
+        if not needs_migrate:
             return
         fresh_data = load_data()
         auth = fresh_data.get(domain) if isinstance(fresh_data, dict) else None
         if not isinstance(auth, dict):
             return
-        log(f"检测到站点 {domain} 存在旧版内联 Lua 块配置，先自动迁移为 1Panel 兼容的外部 Lua 脚本格式...")
+        log(f"检测到站点 {domain} 存在旧版不兼容 1Panel 解析器的反代配置，先自动迁移为外部文件格式...")
         migrated = update_nginx_config(
             domain,
             auth.get('oauth_port', GLOBAL_SSO_PORT),
@@ -3544,7 +3564,7 @@ def _ensure_1panel_parser_compatible_proxy_conf(domain):
                     latest[domain]['nginx_config'] = migrated
                     save_data(latest)
     except Exception as e:
-        log(f"自动迁移站点 {domain} 外部 Lua 配置时发生异常: {e}")
+        log(f"自动迁移站点 {domain} 外部 Lua/JSON 配置时发生异常: {e}")
 
 def toggle_nginx_ssl(domain, enable, ssl_id=None):
     """控制 1Panel 网站 HTTPS 开关，支持指定已有证书 ID 进行绑定，不作强制证书搜索"""
@@ -7026,22 +7046,35 @@ def sync_apple_aasa_config(apps=None, reload_nginx=True, target_domain=None):
     if not root_conf:
         return False, f"未找到域名 {kc_host} 的 OpenResty 反代目录"
     aasa_conf = os.path.join(os.path.dirname(root_conf), "aasa.conf")
+    lua_host_dir, lua_container_dir = _get_site_lua_paths(kc_host, root_conf)
+    aasa_json_host = os.path.join(lua_host_dir, "apple-app-site-association.json")
+    aasa_json_container = f"{lua_container_dir}/apple-app-site-association.json"
 
     if not clean_apps:
+        removed = False
         if os.path.exists(aasa_conf):
             os.remove(aasa_conf)
-            if reload_nginx:
-                reload_openresty()
+            removed = True
+        if os.path.exists(aasa_json_host):
+            try:
+                os.remove(aasa_json_host)
+            except OSError:
+                pass
+        if removed and reload_nginx:
+            reload_openresty()
         return True, "已清理 AASA 配置"
 
     payload = json.dumps({"webcredentials": {"apps": clean_apps}}, ensure_ascii=True, separators=(",", ":"))
+    os.makedirs(lua_host_dir, exist_ok=True)
+    _atomic_write_text_file(aasa_json_host, payload + "\n", mode=0o644)
+
     content = (
-        "# Apple Associated Domains (Passkey webcredentials) — 公开只读元数据\n"
+        "# Apple Associated Domains (Passkey webcredentials) — 静态文件提供，兼容 1Panel Go Nginx 解析器\n"
         "location = /.well-known/apple-app-site-association {\n"
         "    default_type application/json;\n"
         '    add_header Cache-Control "public, max-age=300";\n'
         '    add_header X-Content-Type-Options "nosniff";\n'
-        f"    return 200 '{payload}';\n"
+        f"    alias {aasa_json_container};\n"
         "}\n"
     )
     directory = os.path.dirname(aasa_conf)
