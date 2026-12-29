@@ -3489,7 +3489,7 @@ def create_nginx_auth(domain, oauth_port, target_host, target_port):
     disabled_backups = []
     try:
         proxy_dir = os.path.dirname(proxy_conf)
-        extra_confs = [f for f in os.listdir(proxy_dir) if f.endswith(".conf") and f != "root.conf"]
+        extra_confs = [f for f in os.listdir(proxy_dir) if f.endswith(".conf") and f not in ("root.conf", "aasa.conf")]
         for fname in extra_confs:
             src_p = os.path.join(proxy_dir, fname)
             dst_p = os.path.join(proxy_dir, f"{fname}.kam-disabled")
@@ -3566,8 +3566,38 @@ def _ensure_1panel_parser_compatible_proxy_conf(domain):
     except Exception as e:
         log(f"自动迁移站点 {domain} 外部 Lua/JSON 配置时发生异常: {e}")
 
+def migrate_all_1panel_parser_incompatible_confs(reload_nginx=True):
+    """扫描全部已托管站点的 proxy/root.conf 与 aasa.conf，将残留内联 JSON/Lua 自动迁移为 1Panel v2 兼容格式。"""
+    migrated = []
+    data = load_data()
+    if not isinstance(data, dict):
+        return migrated
+    for domain in list(data.keys()):
+        try:
+            proxy_conf = get_proxy_conf_path(domain)
+            if not proxy_conf:
+                continue
+            needs = False
+            for fname in ("root.conf", "aasa.conf"):
+                fp = os.path.join(os.path.dirname(proxy_conf), fname)
+                if os.path.exists(fp):
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                    if any(tok in txt for tok in ("_by_lua_block", '""', "return 200 '{", 'return 200 "{')):
+                        needs = True
+                        break
+            if needs:
+                _ensure_1panel_parser_compatible_proxy_conf(domain)
+                migrated.append(domain)
+        except Exception as e:
+            log(f"批量迁移站点 {domain} 配置异常: {e}")
+    if migrated and reload_nginx:
+        reload_openresty()
+    return migrated
+
+
 def toggle_nginx_ssl(domain, enable, ssl_id=None):
-    """控制 1Panel 网站 HTTPS 开关，支持指定已有证书 ID 进行绑定，不作强制证书搜索"""
+    """控制 1Panel 网站 HTTPS 开关，使用 1Panel v2 标准 WebsiteHTTPSOp 字段并前置消除解析器不兼容配置"""
     _ensure_1panel_parser_compatible_proxy_conf(domain)
     ws_res = call_1panel_api("/api/v1/websites/search", "POST", {"page": 1, "pageSize": 10, "info": domain, "orderBy": "created_at", "order": "null"})
     if not (ws_res and ws_res.get("code") == 200 and ws_res.get("data") and ws_res["data"]["items"]):
@@ -3580,16 +3610,29 @@ def toggle_nginx_ssl(domain, enable, ssl_id=None):
         return False
         
     ws_id = ws_item["id"]
+    default_ciphers = (
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "DHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:"
+        "ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:!aNULL:!eNULL:!EXPORT:!DSS:!DES:!RC4:!3DES:!MD5:!PSK:!KRB5:!SRP:!CAMELLIA:!SEED"
+    )
     
     if not enable:
         # 关闭 SSL
         https_payload = {
-            "websiteID": ws_id,
+            "websiteId": ws_id,
             "enable": False,
-            "websiteSSLID": 0,
+            "websiteSSLId": 0,
             "type": "manual",
             "httpConfig": "HTTPAlso",
-            "httpsPorts": [443]
+            "httpsPorts": [443],
+            "SSLProtocol": ["TLSv1.3", "TLSv1.2"],
+            "algorithm": default_ciphers,
+            "hsts": False,
+            "hstsIncludeSubDomains": False,
+            "http3": False,
         }
         res = call_1panel_api(f"/api/v1/websites/{ws_id}/https", "POST", https_payload)
         if res and res.get("code") == 200:
@@ -3623,12 +3666,17 @@ def toggle_nginx_ssl(domain, enable, ssl_id=None):
                     break
 
     https_payload = {
-        "websiteID": ws_id,
+        "websiteId": ws_id,
         "enable": True,
-        "websiteSSLID": int(target_ssl_id) if target_ssl_id else 0,
+        "websiteSSLId": int(target_ssl_id) if target_ssl_id else 0,
         "type": "existed" if target_ssl_id else "manual",
         "httpConfig": "HTTPToHTTPS",
-        "httpsPorts": [443]
+        "httpsPorts": [443],
+        "SSLProtocol": ["TLSv1.3", "TLSv1.2"],
+        "algorithm": default_ciphers,
+        "hsts": False,
+        "hstsIncludeSubDomains": False,
+        "http3": False,
     }
     res = call_1panel_api(f"/api/v1/websites/{ws_id}/https", "POST", https_payload)
     if res and res.get("code") == 200:
